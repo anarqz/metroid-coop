@@ -46,7 +46,8 @@ static const SwrPluginApi* A;   /* the game's plugin API (coop_impl_get) */
 #define E_POS_Z 0x64
 #define E_ANG   0x78
 
-static const char PUPPET_NAME[] = "CoopPeer";
+#define PUPPET_NAME pup_name(0)   /* the current other player's entities: CoopPeer<id>, CoopPeerBall<id> */
+#define BALL_NAME   pup_name(1)
 
 /* ---- log: mods/coop/metroidcoop.log (the plugin keeps the last 4 runs as metroidcoop.1..4.log). Debug mode
    (setting debug=1, Mods > Online Co-op > Options) adds the periodic state lines (logv_). ---- */
@@ -223,9 +224,27 @@ static struct sockaddr_in g_peer;
 static char g_name[17] = "Player";
 static u32 g_frame, g_seq;
 static float g_anim_tol = 0.12f;   /* anim_apply: seconds of drift before the time is corrected */
-static StatePkt g_remote; static int g_have_remote; static DWORD g_remote_tick, g_remote_joined, g_load_tick;
-
-static u64 g_puppet;   /* (tentative: defined with the puppet code) */
+/* ---- the other players: what this game knows and shows of each other player is kept by player id (0..3; my own id
+   stays empty). The code works on one of them at a time, g_pi: g_remote, g_puppet, ... are that player's. ---- */
+#define MAXPL 4
+static int g_pi;                     /* the other player the code is working on */
+static int g_focus = -1;             /* the other player the shared enemies follow (the lowest id but mine) */
+static StatePkt g_remote_[MAXPL]; static int g_have_remote_[MAXPL]; static DWORD g_remote_tick_[MAXPL], g_remote_joined_[MAXPL];
+#define g_remote        (g_remote_[g_pi])
+#define g_have_remote   (g_have_remote_[g_pi])
+#define g_remote_tick   (g_remote_tick_[g_pi])
+#define g_remote_joined (g_remote_joined_[g_pi])
+static DWORD g_load_tick;
+static u64 g_puppet_[MAXPL];
+#define g_puppet (g_puppet_[g_pi])
+static const char* pup_name(int ball) {
+    static char nm[2][MAXPL][20];
+    snprintf(nm[ball][g_pi], 20, ball ? "CoopPeerBall%d" : "CoopPeer%d", g_pi);
+    return nm[ball][g_pi];
+}
+static void pi_focus(void) { g_pi = g_focus >= 0 ? g_focus : 0; }
+/* a player counts as here (fresh) while their state keeps coming */
+static int pi_fresh(int i, DWORD ms) { return g_have_remote_[i] && g_remote_[i].ingame && GetTickCount() - g_remote_tick_[i] < ms; }
 static int g_ff;   /* setting friendly_fire=1: your shots hurt the other player */
 static int g_slot = 1;   /* setting player=1..4 */
 static const float SLOT_RGB[5][3] = { {1, 1, 1}, {1.f, .12f, .1f}, {.15f, .45f, 1.f}, {1.f, .85f, .1f}, {.15f, 1.f, .25f} };
@@ -262,12 +281,12 @@ static void ini_import_old(void) {
     logf_("settings imported from coop.ini");
 }
 
-static int g_port = 27100; static char g_peer_text[64] = "127.0.0.1:27101";
+static int g_port = 27100; static char g_join_text[64];   /* host: the server port; joiner: the server as address:port */
 static void read_ini(void) {
     ini_import_old();
     snprintf(g_name, sizeof g_name, "%s", A->setting_get("name", "Player"));
     g_port = ini_int("port", 27100);
-    snprintf(g_peer_text, sizeof g_peer_text, "%s", A->setting_get("peer", "127.0.0.1:27101"));
+    snprintf(g_join_text, sizeof g_join_text, "%s", A->setting_get("join", ""));
     g_ff = ini_int("friendly_fire", 0);
     g_fk = ini_int("friendly_kill", 0);
     g_sb = ini_int("shared_bosses", 0);
@@ -279,24 +298,251 @@ static void read_ini(void) {
     g_slot = ini_int("player", 1); if (g_slot < 1 || g_slot > 4) g_slot = 1;
 }
 
-/* the UDP socket on g_port, the other player at g_peer_text (again after a change in the ONLINE tab) */
-static void net_open(void) {
-    int port = g_port; char peer[64]; snprintf(peer, sizeof peer, "%s", g_peer_text);
+/* ---- session: the host opens a server on its UDP port (reachable: a port forward or a tunnel); joiners connect to
+   host:port from any port. Up to 4 players: the host is player 0 and relays (each joiner talks only to the host); every
+   packet starts with a small header naming the player it comes from. Nothing goes online before the player opens a
+   server or connects. The host can kick (until it lets them back or closes the server) or ban (kept in the settings)
+   a player, by IP address. ---- */
+enum { NET_OFF, NET_HOST, NET_JOIN };
+static int g_net;                    /* NET_* */
+static int g_peer_ok;                /* someone else is in the session (host: a joiner; joiner: welcomed by the host) */
+static int g_my_id;                  /* my player id: the host 0, joiners 1..3 (given by the host) */
+typedef struct { int used; struct sockaddr_in addr; DWORD seen; char name[17]; u8 slot; } Member;
+static Member g_mem[MAXPL];          /* by player id. Host: who is in (addresses); joiner: the host's roster (no addresses) */
+static struct sockaddr_in g_peer;    /* joiner: the host */
+static DWORD g_peer_seen, g_hello_tick, g_roster_tick;
+#pragma pack(push, 1)
+typedef struct { u32 magic; u8 kind; char name[17]; char text[46]; } CtlPkt;
+typedef struct { u8 tag, from, rsv[2]; } WireHdr;   /* before every packet but CtlPkt */
+typedef struct { u32 magic; u8 n; struct { u8 id, slot; char name[17]; } e[MAXPL]; } RosterPkt;
+#pragma pack(pop)
+#define CTL_MAGIC 0x43434D44u    /* "DMCC" */
+#define ROSTER_MAGIC 0x4C434D44u /* "DMCL" */
+#define WIRE_TAG 0xC7
+enum { CTL_HELLO = 1, CTL_WELCOME, CTL_FULL, CTL_KICKED, CTL_BANNED, CTL_BYE };
+typedef struct { u32 ip; char name[17]; } Blocked;
+static Blocked g_kicked[16], g_banned[32]; static int g_nkicked, g_nbanned;
+static int g_rx_from = -1;           /* the player the packet being handled comes from */
+static void ov_note(const char* fmt, ...);
+static void peer_gone(int id);       /* the per-player state of a player who left */
+
+static int same_addr(const struct sockaddr_in* a, const struct sockaddr_in* b) { return a->sin_addr.s_addr == b->sin_addr.s_addr && a->sin_port == b->sin_port; }
+static void raw_send(const void* b, int n, const struct sockaddr_in* to) { sendto(g_sock, (const char*)b, n, 0, (const struct sockaddr*)to, sizeof *to); }
+/* a packet with its header to everyone else (host) or to the host (joiner); skip = a player id not to send it to */
+static void wire_send(int from, const void* b, int n, int skip) {
+    if (g_sock == INVALID_SOCKET || n > 2000) return;
+    char buf[2048]; WireHdr h = { WIRE_TAG, (u8)from, {0, 0} }; memcpy(buf, &h, sizeof h); memcpy(buf + sizeof h, b, n);
+    if (g_net == NET_HOST) { for (int i = 1; i < MAXPL; i++) if (g_mem[i].used && i != skip) raw_send(buf, n + (int)sizeof h, &g_mem[i].addr); }
+    else if (g_net == NET_JOIN && g_peer_ok) raw_send(buf, n + (int)sizeof h, &g_peer);
+}
+static void net_send(const void* b, int n) { if (g_peer_ok) wire_send(g_my_id, b, n, -1); }
+static void ctl_send(u8 kind, const struct sockaddr_in* to, const char* text, int copies) {
+    CtlPkt k; memset(&k, 0, sizeof k); k.magic = CTL_MAGIC; k.kind = kind;
+    snprintf(k.name, sizeof k.name, "%s", g_name); if (text) snprintf(k.text, sizeof k.text, "%s", text);
+    for (int i = 0; i < copies; i++) raw_send(&k, sizeof k, to);
+}
+static const char* ip_str(u32 ip) { static char b[4][20]; static int k; struct in_addr a; a.s_addr = ip; k = (k + 1) & 3; snprintf(b[k], sizeof b[k], "%s", inet_ntoa(a)); return b[k]; }
+static int blocked_find(const Blocked* l, int n, u32 ip) { for (int i = 0; i < n; i++) if (l[i].ip == ip) return i; return -1; }
+static void bans_save(void) {
+    char v[32 * 40] = ""; size_t o = 0;
+    for (int i = 0; i < g_nbanned && o < sizeof v - 40; i++) o += snprintf(v + o, sizeof v - o, "%s%s|%s", i ? "," : "", ip_str(g_banned[i].ip), g_banned[i].name);
+    A->setting_set("bans", v);
+}
+static void bans_load(void) {
+    char v[32 * 40]; snprintf(v, sizeof v, "%s", A->setting_get("bans", "")); g_nbanned = 0;
+    for (char* e = strtok(v, ","); e && g_nbanned < 32; e = strtok(0, ",")) {
+        char* bar = strchr(e, '|'); if (bar) *bar = 0;
+        struct in_addr a; if (inet_pton(AF_INET, e, &a) != 1) continue;
+        g_banned[g_nbanned].ip = a.s_addr; snprintf(g_banned[g_nbanned].name, 17, "%s", bar ? bar + 1 : "?"); g_nbanned++;
+    }
+}
+static int sock_open(int port) {   /* port 0: any free one */
     if (g_sock != INVALID_SOCKET) closesocket(g_sock);
     WSADATA w; WSAStartup(MAKEWORD(2, 2), &w);
     g_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     u_long nb = 1; ioctlsocket(g_sock, FIONBIO, &nb);
     struct sockaddr_in me = { 0 }; me.sin_family = AF_INET; me.sin_port = htons((u_short)port); me.sin_addr.s_addr = htonl(INADDR_ANY);
-    if (bind(g_sock, (struct sockaddr*)&me, sizeof me)) logf_("bind %d failed: %d", port, WSAGetLastError());
-    char host[64]; int pport = 27101; snprintf(host, sizeof host, "%s", peer);
-    char* colon = strrchr(host, ':'); if (colon) { *colon = 0; pport = atoi(colon + 1); }
-    g_peer.sin_family = AF_INET; g_peer.sin_port = htons((u_short)pport);
-    if (inet_pton(AF_INET, host, &g_peer.sin_addr) != 1) {   /* a host name (a tunnel's address, a dynamic DNS name) */
-        struct addrinfo hint = { 0 }, *r = 0; hint.ai_family = AF_INET; hint.ai_socktype = SOCK_DGRAM;
-        if (!getaddrinfo(host, 0, &hint, &r) && r) { g_peer.sin_addr = ((struct sockaddr_in*)r->ai_addr)->sin_addr; freeaddrinfo(r); }
-        else logf_("peer %s: the address could not be resolved", host);
+    if (bind(g_sock, (struct sockaddr*)&me, sizeof me)) {
+        logf_("bind %d failed: %d", port, WSAGetLastError()); closesocket(g_sock); g_sock = INVALID_SOCKET; return 0;
     }
-    logf_("co-op: %s on UDP %d, peer %s:%d", g_name, port, host, pport);
+    return 1;
+}
+static int sock_port(void) { struct sockaddr_in a; int l = sizeof a; return getsockname(g_sock, (struct sockaddr*)&a, &l) ? 0 : ntohs(a.sin_port); }
+static int others(void) { int n = 0; for (int i = 0; i < MAXPL; i++) n += g_mem[i].used && i != g_my_id; return n; }
+static void member_drop(int id, const char* why) {
+    if (id < 0 || id >= MAXPL || !g_mem[id].used) return;
+    logf_("session: %s %s", g_mem[id].name[0] ? g_mem[id].name : "a player", why);
+    g_mem[id].used = 0; peer_gone(id); g_roster_tick = 0;
+    g_peer_ok = g_net == NET_HOST ? others() > 0 : g_peer_ok;
+}
+static void net_stop(int bye) {
+    if (bye && g_sock != INVALID_SOCKET) {
+        if (g_net == NET_HOST) { for (int i = 1; i < MAXPL; i++) if (g_mem[i].used) ctl_send(CTL_BYE, &g_mem[i].addr, "server closed", 3); }
+        else if (g_net == NET_JOIN && g_peer_ok) ctl_send(CTL_BYE, &g_peer, "left", 3);
+    }
+    if (g_sock != INVALID_SOCKET) closesocket(g_sock);
+    for (int i = 0; i < MAXPL; i++) if (g_mem[i].used && i != g_my_id) peer_gone(i);
+    memset(g_mem, 0, sizeof g_mem);
+    g_sock = INVALID_SOCKET; g_net = NET_OFF; g_peer_ok = 0; g_my_id = 0;
+    if (g_nkicked) { g_nkicked = 0; logf_("session: kicks cleared (server closed)"); }
+}
+static void me_member(void) { Member* m = &g_mem[g_my_id]; m->used = 1; snprintf(m->name, sizeof m->name, "%s", g_name); m->slot = (u8)g_slot; m->seen = GetTickCount(); }
+static int net_host(int port) {
+    net_stop(1);
+    if (!sock_open(port)) { ov_note("Could not open the server on UDP %d (port in use?)", port); return 0; }
+    g_net = NET_HOST; g_my_id = 0; g_peer_ok = 0; me_member();
+    logf_("session: server open on UDP %d as %s", port, g_name);
+    return 1;
+}
+static int net_join(const char* text, int local_port) {
+    net_stop(1);
+    char host[64]; int pport = 27100; snprintf(host, sizeof host, "%s", text);
+    char* colon = strrchr(host, ':'); if (colon) { *colon = 0; pport = atoi(colon + 1); }
+    struct sockaddr_in to = { 0 }; to.sin_family = AF_INET; to.sin_port = htons((u_short)pport);
+    if (inet_pton(AF_INET, host, &to.sin_addr) != 1) {   /* a host name (a tunnel's address, a dynamic DNS name) */
+        struct addrinfo hint = { 0 }, *r = 0; hint.ai_family = AF_INET; hint.ai_socktype = SOCK_DGRAM;
+        if (!getaddrinfo(host, 0, &hint, &r) && r) { to.sin_addr = ((struct sockaddr_in*)r->ai_addr)->sin_addr; freeaddrinfo(r); }
+        else { ov_note("%s: address not found", host); return 0; }
+    }
+    if (!sock_open(local_port)) { ov_note("Could not open a network port"); return 0; }
+    g_net = NET_JOIN; g_peer = to; g_peer_ok = 0; g_hello_tick = 0;
+    logf_("session: joining %s:%d from UDP %d", host, pport, sock_port());
+    return 1;
+}
+/* host: the roster (who is in, ids, names, colours) to the joiners, every second and on a change */
+static void roster_send(void) {
+    RosterPkt r; memset(&r, 0, sizeof r); r.magic = ROSTER_MAGIC;
+    me_member();
+    for (int i = 0; i < MAXPL; i++) if (g_mem[i].used) { r.e[r.n].id = (u8)i; r.e[r.n].slot = g_mem[i].slot; snprintf(r.e[r.n].name, 17, "%s", g_mem[i].name); r.n++; }
+    wire_send(0, &r, sizeof r, -1);
+}
+static void roster_rx(const RosterPkt* r) {   /* joiner */
+    int in[MAXPL] = { 0 };
+    for (int k = 0; k < r->n && k < MAXPL; k++) {
+        int id = r->e[k].id; if (id >= MAXPL) continue;
+        in[id] = 1; Member* m = &g_mem[id];
+        if (!m->used) logf_("session: %.16s is in (player %d)", r->e[k].name, id);
+        m->used = 1; m->slot = r->e[k].slot; snprintf(m->name, sizeof m->name, "%.16s", r->e[k].name); m->seen = GetTickCount();
+    }
+    for (int i = 0; i < MAXPL; i++) if (g_mem[i].used && !in[i] && i != g_my_id) member_drop(i, "left");
+}
+/* a session packet: on the game thread (net_poll) */
+static void ctl_rx(const CtlPkt* k, const struct sockaddr_in* from) {
+    char nm[17]; snprintf(nm, sizeof nm, "%.16s", k->name);
+    if (g_net == NET_HOST) {
+        int id = -1; for (int i = 1; i < MAXPL; i++) if (g_mem[i].used && same_addr(&g_mem[i].addr, from)) id = i;
+        if (k->kind == CTL_HELLO) {
+            if (blocked_find(g_banned, g_nbanned, from->sin_addr.s_addr) >= 0) { ctl_send(CTL_BANNED, from, 0, 2); return; }
+            if (blocked_find(g_kicked, g_nkicked, from->sin_addr.s_addr) >= 0) { ctl_send(CTL_KICKED, from, 0, 2); return; }
+            if (id < 0) {
+                for (int i = 1; i < MAXPL && id < 0; i++) if (!g_mem[i].used) id = i;
+                if (id < 0) { ctl_send(CTL_FULL, from, 0, 2); return; }
+                Member* m = &g_mem[id]; memset(m, 0, sizeof *m); m->used = 1; m->addr = *from; snprintf(m->name, sizeof m->name, "%s", nm);
+                logf_("session: %s joined from %s:%u as player %d", nm, ip_str(from->sin_addr.s_addr), ntohs(from->sin_port), id);
+                g_peer_ok = 1; g_roster_tick = 0;
+            }
+            g_mem[id].seen = GetTickCount();
+            char t[16]; snprintf(t, sizeof t, "id=%d", id); ctl_send(CTL_WELCOME, from, t, 1);
+        } else if (k->kind == CTL_BYE && id >= 0) member_drop(id, "left");
+        return;
+    }
+    if (g_net != NET_JOIN || !same_addr(from, &g_peer)) return;
+    switch (k->kind) {
+    case CTL_WELCOME: {
+        int id = !strncmp(k->text, "id=", 3) ? atoi(k->text + 3) : 1; if (id < 1 || id >= MAXPL) id = 1;
+        if (!g_peer_ok || id != g_my_id) { logf_("session: in %s's server as player %d", nm, id); if (!g_peer_ok) ov_note("Connected to %s's server", nm); }
+        g_my_id = id; g_peer_ok = 1; g_peer_seen = GetTickCount(); me_member();
+        break; }
+    case CTL_FULL: net_stop(0); ov_note("%s's server is full (4 players)", nm); break;
+    case CTL_KICKED: net_stop(0); ov_note("%s kicked you from the server", nm); logf_("session: kicked by %s", nm); break;
+    case CTL_BANNED: net_stop(0); ov_note("%s banned you from the server", nm); logf_("session: banned by %s", nm); break;
+    case CTL_BYE: net_stop(0); ov_note("%s closed the server", nm); logf_("session: %s closed the server", nm); break;
+    }
+}
+/* the header of a received packet: who sent it. Host: only a member, as itself (then passed on to the others);
+   joiner: only the host. Returns the sender's player id, or -1 to drop it. */
+static int wire_rx(const char* buf, int n, const struct sockaddr_in* from) {
+    if (n < (int)sizeof(WireHdr) || ((const WireHdr*)buf)->tag != WIRE_TAG) return -1;
+    if (g_net == NET_HOST) {
+        for (int i = 1; i < MAXPL; i++) if (g_mem[i].used && same_addr(&g_mem[i].addr, from)) {
+            g_mem[i].seen = GetTickCount();
+            wire_send(i, buf + sizeof(WireHdr), n - (int)sizeof(WireHdr), i);   /* relay to the other joiners */
+            return i;
+        }
+        return -1;
+    }
+    if (g_net != NET_JOIN || !g_peer_ok || !same_addr(from, &g_peer)) return -1;
+    g_peer_seen = GetTickCount();
+    int id = ((const WireHdr*)buf)->from;
+    return id < MAXPL && id != g_my_id ? id : -1;
+}
+/* each frame: knock on the host's door until it answers (and keep it knowing we are here); a player silent for 15 s
+   is gone */
+static void net_tick(void) {
+    DWORD now = GetTickCount();
+    if (g_net == NET_JOIN && g_sock != INVALID_SOCKET && (!g_peer_ok || now - g_hello_tick > 2000) && now - g_hello_tick > 1000) {
+        g_hello_tick = now; ctl_send(CTL_HELLO, &g_peer, 0, 1);
+    }
+    if (g_net == NET_JOIN && g_peer_ok && now - g_peer_seen > 15000) {
+        logf_("session: the server timed out");
+        for (int i = 0; i < MAXPL; i++) if (g_mem[i].used && i != g_my_id) member_drop(i, "is out of reach");
+        g_peer_ok = 0; ov_note("Lost the server: trying again");
+    }
+    if (g_net == NET_HOST) {
+        for (int i = 1; i < MAXPL; i++) if (g_mem[i].used && now - g_mem[i].seen > 15000) member_drop(i, "timed out");
+        if (now - g_roster_tick > 1000 && others()) { g_roster_tick = now; roster_send(); }
+    }
+}
+static void kick_or_ban(int id, int ban) {
+    if (g_net != NET_HOST || id < 1 || id >= MAXPL || !g_mem[id].used) return;
+    Blocked b; b.ip = g_mem[id].addr.sin_addr.s_addr; snprintf(b.name, sizeof b.name, "%s", g_mem[id].name);
+    ctl_send(ban ? CTL_BANNED : CTL_KICKED, &g_mem[id].addr, 0, 3);
+    if (ban) { if (blocked_find(g_banned, g_nbanned, b.ip) < 0 && g_nbanned < 32) g_banned[g_nbanned++] = b; bans_save(); }
+    else if (blocked_find(g_kicked, g_nkicked, b.ip) < 0 && g_nkicked < 16) g_kicked[g_nkicked++] = b;
+    ov_note("%s %s", b.name, ban ? "banned" : "kicked");
+    member_drop(id, ban ? "banned" : "kicked");
+}
+static void unblock(int ban, int i) {
+    Blocked* l = ban ? g_banned : g_kicked; int* n = ban ? &g_nbanned : &g_nkicked;
+    if (i < 0 || i >= *n) return;
+    ov_note("%s %s", l[i].name, ban ? "unbanned" : "can join again");
+    memmove(l + i, l + i + 1, (*n - i - 1) * sizeof *l); (*n)--;
+    if (ban) bans_save();
+}
+/* a module reload keeps the session: saved on unload, taken back on load in the same game run */
+static void session_save(void) {
+    char p[MAX_PATH]; snprintf(p, sizeof p, "%ssession_this_run.txt", A->mod_dir);
+    FILE* f = fopen(p, "w"); if (!f) return;
+    fprintf(f, "%lu %d %d %d %u %u %d\n", GetCurrentProcessId(), g_net, g_sock != INVALID_SOCKET ? sock_port() : 0, g_my_id,
+            (unsigned)g_peer.sin_addr.s_addr, (unsigned)g_peer.sin_port, g_peer_ok);
+    for (int i = 0; i < MAXPL; i++) if (g_mem[i].used && i != g_my_id)
+        fprintf(f, "M %d %u %u %u %s\n", i, (unsigned)g_mem[i].addr.sin_addr.s_addr, (unsigned)g_mem[i].addr.sin_port, (unsigned)g_mem[i].slot, g_mem[i].name[0] ? g_mem[i].name : "?");
+    for (int i = 0; i < g_nkicked; i++) fprintf(f, "K %u %s\n", (unsigned)g_kicked[i].ip, g_kicked[i].name);
+    fclose(f);
+}
+static void session_load(void) {
+    char p[MAX_PATH]; snprintf(p, sizeof p, "%ssession_this_run.txt", A->mod_dir);
+    FILE* f = fopen(p, "r"); if (!f) return;
+    unsigned long pid; int net, port, id, ok; unsigned ip, pp;
+    if (fscanf(f, "%lu %d %d %d %u %u %d", &pid, &net, &port, &id, &ip, &pp, &ok) == 7 && pid == GetCurrentProcessId() && net && port && id >= 0 && id < MAXPL && sock_open(port)) {
+        g_net = net; g_my_id = id; g_peer.sin_family = AF_INET; g_peer.sin_addr.s_addr = ip; g_peer.sin_port = (u_short)pp; g_peer_ok = ok;
+        g_peer_seen = GetTickCount(); me_member();
+        char tag[4];
+        while (fscanf(f, " %1s", tag) == 1) {
+            if (tag[0] == 'M') {
+                int mid; unsigned mip, mp, sl; char nm[17];
+                if (fscanf(f, "%d %u %u %u %16s", &mid, &mip, &mp, &sl, nm) != 5 || mid < 0 || mid >= MAXPL) break;
+                Member* m = &g_mem[mid]; m->used = 1; m->addr.sin_family = AF_INET; m->addr.sin_addr.s_addr = mip; m->addr.sin_port = (u_short)mp;
+                m->slot = (u8)sl; snprintf(m->name, sizeof m->name, "%s", nm); m->seen = GetTickCount();
+            } else if (tag[0] == 'K' && g_nkicked < 16) {
+                unsigned kip; char kn[17];
+                if (fscanf(f, "%u %16s", &kip, kn) != 2) break;
+                g_kicked[g_nkicked].ip = kip; snprintf(g_kicked[g_nkicked].name, 17, "%s", kn); g_nkicked++;
+            } else break;
+        }
+        logf_("session: kept after the module reload (%s, UDP %d, player %d)", net == NET_HOST ? "server" : "joined", port, id);
+    }
+    fclose(f);
 }
 
 /* missiles: replayed with the puppet gun's own Fire (vtable +0x50) while coop_replaying() is 1, which the canfire/ammo hooks (mod.json)
@@ -305,7 +551,10 @@ static void net_open(void) {
 typedef struct { u32 magic, seq; u64 gunvt; u8 charged; } MissilePkt;
 #pragma pack(pop)
 #define MISSILE_MAGIC 0x4D434D44u /* "DMCM" */
-static MissilePkt g_misq[8]; static int g_misn; static u32 g_mis_seq, g_mis_last_in;
+static MissilePkt g_misq_[MAXPL][8]; static int g_misn_[MAXPL]; static u32 g_mis_seq, g_mis_last_in_[MAXPL];
+#define g_misq (g_misq_[g_pi])
+#define g_misn (g_misn_[g_pi])
+#define g_mis_last_in (g_mis_last_in_[g_pi])
 static int g_replaying;
 int coop_replaying_impl(void) { return g_replaying; }
 /* beam shots: see the shots section */
@@ -313,7 +562,10 @@ int coop_replaying_impl(void) { return g_replaying; }
 typedef struct { u32 magic, seq; u64 gunvt; u32 mode; u8 charged, extra; float o[3], d[3], aux[3]; } ShotPkt;
 #pragma pack(pop)
 #define SHOT_MAGIC 0x53434D44u /* "DMCS" */
-static ShotPkt g_shotq[16]; static int g_shotn; static u32 g_shot_seq, g_shot_last_in;
+static ShotPkt g_shotq_[MAXPL][16]; static int g_shotn_[MAXPL]; static u32 g_shot_seq, g_shot_last_in_[MAXPL];
+#define g_shotq (g_shotq_[g_pi])
+#define g_shotn (g_shotn_[g_pi])
+#define g_shot_last_in (g_shot_last_in_[g_pi])
 static u64 g_local_ent; static int g_aimtrace = 0;   /* the local player entity, for the shot filter (set each frame) */
 
 /* events (door opened, ...): sent 3 times, de-duplicated by seq */
@@ -322,18 +574,18 @@ typedef struct { u32 magic; u32 seq; u8 kind; char name[63]; } EvtPkt;
 #pragma pack(pop)
 #define EVT_MAGIC 0x45434D44u /* "DMCE" */
 enum { EVT_DOOR_OPEN = 1, EVT_PICKUP = 2, EVT_FF_HIT = 3, EVT_TRIGGER = 4, EVT_DEATH = 5 };
-static volatile LONG g_death_in;
+static volatile LONG g_death_in; static volatile LONG g_death_from;   /* who went down */
 static const char* const DEATH_MODES[3] = { "each on their own", "shared death", "hardcore" };   /* the other player went down (shared death / hardcore): the game thread takes us down too */
 /* scripted triggers another player already set off: they do not fire here (coop_trigger_impl) */
 static char g_rtrig[128][48]; static int g_nrtrig;
 static int g_trig_firing; static DWORD g_together_until;   /* a trigger fired with the other player: their scene plays here too */
 static volatile int g_seen_dirty;   /* set on the network thread, saved on the game thread */
-static EvtPkt g_evq[16]; static int g_evn;
-static u32 g_evt_seq, g_evt_last_in;
+static EvtPkt g_evq[16]; static int g_evq_from[16]; static int g_evn;
+static u32 g_evt_seq;
 static void evt_send(u8 kind, const char* name) {
     EvtPkt e = { EVT_MAGIC, ++g_evt_seq, kind, {0} };
     snprintf(e.name, sizeof e.name, "%s", name);
-    for (int i = 0; i < 3; i++) sendto(g_sock, (const char*)&e, sizeof e, 0, (struct sockaddr*)&g_peer, sizeof g_peer);
+    for (int i = 0; i < 3; i++) net_send((const char*)&e, sizeof e);
 }
 
 /* room rules from the host: every second and 3 times on a change (rev) */
@@ -347,14 +599,83 @@ static RoomPkt g_room_in; static volatile LONG g_room_new; static DWORD g_room_t
 typedef struct { u32 magic, seq; u8 slot; char name[17]; char text[101]; } ChatPkt;
 #pragma pack(pop)
 #define CHAT_MAGIC 0x54434D44u /* "DMCT" */
-static u32 g_chat_seq, g_chat_last_in;
+static u32 g_chat_seq;
 static void chat_add(const char* name, int slot, const char* text);
+/* muted players (setting muted=name,name): their chat lines are not shown. Read on the game thread, changed from the tab. */
+static SRWLOCK g_mute_lk = SRWLOCK_INIT; static char g_muted[16][17]; static int g_nmuted;
+static int is_muted(const char* name) {
+    int r = 0; AcquireSRWLockShared(&g_mute_lk);
+    for (int i = 0; i < g_nmuted && !r; i++) r = !strcmp(g_muted[i], name);
+    ReleaseSRWLockShared(&g_mute_lk); return r;
+}
+static void mute_set(const char* name, int on) {
+    char v[16 * 18] = ""; size_t o = 0;
+    AcquireSRWLockExclusive(&g_mute_lk);
+    int i = 0; while (i < g_nmuted && strcmp(g_muted[i], name)) i++;
+    if (on && i == g_nmuted && g_nmuted < 16) snprintf(g_muted[g_nmuted++], 17, "%s", name);
+    if (!on && i < g_nmuted) { memmove(g_muted[i], g_muted[i + 1], (g_nmuted - i - 1) * 17); g_nmuted--; }
+    for (int k = 0; k < g_nmuted; k++) o += snprintf(v + o, sizeof v - o, "%s%s", k ? "," : "", g_muted[k]);
+    ReleaseSRWLockExclusive(&g_mute_lk);
+    A->setting_set("muted", v);
+}
+static void mutes_load(void) {
+    char v[16 * 18]; snprintf(v, sizeof v, "%s", A->setting_get("muted", ""));
+    AcquireSRWLockExclusive(&g_mute_lk); g_nmuted = 0;
+    for (char* e = strtok(v, ","); e && g_nmuted < 16; e = strtok(0, ",")) if (*e) snprintf(g_muted[g_nmuted++], 17, "%s", e);
+    ReleaseSRWLockExclusive(&g_mute_lk);
+}
 
 static int enemy_rx(const char* buf, int n);
+static u32 g_evt_last[MAXPL], g_chat_last[MAXPL];
+static void peer_gone(int id) {   /* their puppets go at the next frame (peer_frame) */
+    g_evt_last[id] = 0; g_chat_last[id] = 0;
+    g_have_remote_[id] = 0; g_misn_[id] = 0; g_shotn_[id] = 0; g_mis_last_in_[id] = 0; g_shot_last_in_[id] = 0;
+    if (id == g_focus) g_focus = -1;
+}
+static void focus_pick(void) {
+    int f = -1; for (int i = 0; i < MAXPL && f < 0; i++) if (g_mem[i].used && i != g_my_id) f = i;
+    if (f != g_focus) { if (g_focus >= 0) logf_("session: enemies now follow player %d", f); g_focus = f; }
+}
 static void net_poll(void) {
     union { StatePkt s; EvtPkt e; char raw[2048]; } u; StatePkt p; int n;
-    while ((n = recv(g_sock, (char*)&u, sizeof u, 0)) > 0) {
-        if (enemy_rx(u.raw, n)) continue;
+    char buf[2048 + sizeof(WireHdr)];
+    struct sockaddr_in from; int fl = sizeof from;
+    if (g_sock == INVALID_SOCKET) return;
+    while ((n = recvfrom(g_sock, buf, sizeof buf, 0, (struct sockaddr*)&from, &fl)) > 0) {
+        fl = sizeof from;
+        if (n == sizeof(CtlPkt) && ((CtlPkt*)buf)->magic == CTL_MAGIC) { ctl_rx((CtlPkt*)buf, &from); continue; }
+        /* only the session's players: nobody else gets in without being welcomed */
+        int id = wire_rx(buf, n, &from); if (id < 0) continue;
+        n -= (int)sizeof(WireHdr); memcpy(&u, buf + sizeof(WireHdr), n);
+        g_rx_from = id;
+        if (n == sizeof(RosterPkt) && ((RosterPkt*)&u)->magic == ROSTER_MAGIC) { if (g_net == NET_JOIN && id == 0) { roster_rx((RosterPkt*)&u); focus_pick(); } continue; }
+        if (n == sizeof(ChatPkt) && ((ChatPkt*)&u)->magic == CHAT_MAGIC) {
+            ChatPkt* cp = (ChatPkt*)&u;
+            if (cp->seq != g_chat_last[id]) {
+                g_chat_last[id] = cp->seq; cp->name[16] = 0; cp->text[100] = 0;
+                int m = is_muted(cp->name);
+                if (!m) chat_add(cp->name, cp->slot, cp->text);
+                logf_("chat: %s: %s%s", cp->name, cp->text, m ? " (muted)" : "");
+            }
+            continue;
+        }
+        if (n == sizeof(EvtPkt) && u.e.magic == EVT_MAGIC) {   /* doors, triggers, deaths: from every player */
+            if (u.e.seq != g_evt_last[id]) {   /* the 3 copies share a seq; a restarted player starts again at 1 */
+                g_evt_last[id] = u.e.seq;
+                u.e.name[47] = 0;
+                if (u.e.kind == EVT_DEATH) { InterlockedExchange(&g_death_from, id); InterlockedExchange(&g_death_in, 1); }
+                else if (g_evn < 16) { g_evq_from[g_evn] = id; g_evq[g_evn++] = u.e; }
+            }
+            continue;
+        }
+        if (n == sizeof(StatePkt) && u.s.magic == MAGIC) {   /* names and colours for the lobby, from every player */
+            Member* m = &g_mem[id];
+            if (m->used) { snprintf(m->name, sizeof m->name, "%.16s", u.s.name); m->slot = u.s.slot; }
+        }
+        focus_pick();
+        g_pi = id;
+        if (id == g_my_id) continue;
+        if (enemy_rx(u.raw, n)) { if (id != g_focus) { /* stage 3: enemies of every player */ } continue; }
         if (n == sizeof(MissilePkt) && ((MissilePkt*)&u)->magic == MISSILE_MAGIC) {
             MissilePkt* mp = (MissilePkt*)&u;
             if (mp->seq != g_mis_last_in && g_misn < 8) { g_mis_last_in = mp->seq; g_misq[g_misn++] = *mp; }
@@ -365,32 +686,19 @@ static void net_poll(void) {
             if (sp->seq != g_shot_last_in && g_shotn < 16) { g_shot_last_in = sp->seq; g_shotq[g_shotn++] = *sp; }
             continue;
         }
-        if (n == sizeof(RoomPkt) && ((RoomPkt*)&u)->magic == ROOM_MAGIC) {
+        if (n == sizeof(RoomPkt) && ((RoomPkt*)&u)->magic == ROOM_MAGIC && id == 0) {
             g_room_in = *(RoomPkt*)&u; g_room_in.host[16] = 0; g_room_tick = GetTickCount(); InterlockedExchange(&g_room_new, 1);
-            continue;
-        }
-        if (n == sizeof(ChatPkt) && ((ChatPkt*)&u)->magic == CHAT_MAGIC) {
-            ChatPkt* cp = (ChatPkt*)&u;
-            if (cp->seq != g_chat_last_in) { g_chat_last_in = cp->seq; cp->name[16] = 0; cp->text[100] = 0; chat_add(cp->name, cp->slot, cp->text); logf_("chat: %s: %s", cp->name, cp->text); }
-            continue;
-        }
-        if (n == sizeof(EvtPkt) && u.e.magic == EVT_MAGIC) {
-            if (u.e.seq != g_evt_last_in) {   /* the 3 copies share a seq; a restarted peer starts again at 1 */
-                g_evt_last_in = u.e.seq;
-                u.e.name[47] = 0;
-                if (u.e.kind == EVT_DEATH) InterlockedExchange(&g_death_in, 1);
-                else if (g_evn < 16) g_evq[g_evn++] = u.e;
-            }
             continue;
         }
         p = u.s;
         if (n == sizeof p && p.magic == MAGIC && (!g_have_remote || (int)(p.seq - g_remote.seq) > 0 ||
                                                    (int)(g_remote.seq - p.seq) > 120)) {   /* far behind: the peer restarted or reloaded */
-            if (!g_have_remote) logf_("co-op: peer %.16s connected", p.name);
+            if (!g_have_remote) logf_("co-op: %.16s (player %d) connected", p.name, id);
             p.name[16] = 0;
             g_remote = p; g_have_remote = 1; g_remote_tick = GetTickCount();
         }
     }
+    pi_focus();
 }
 
 /* ---- doors: a door opened in one game opens in the other ----
@@ -511,7 +819,7 @@ static void scene_skip(CPU* c, Scratch* s, const char* cut) {
     static char last[32], noted[32]; static int armed, tries, loaded;
     if (!loaded) { loaded = 1; seen_load(); }
     if (g_seen_dirty) { g_seen_dirty = 0; seen_save(); }
-    if (g_have_remote) seen_cut_note(g_remote.cut);
+    for (int i = 0; i < MAXPL; i++) if (g_have_remote_[i]) { int k = g_pi; g_pi = i; seen_cut_note(g_remote.cut); g_pi = k; }
     { int on = cut[0] != 0; if (g_my_scene && !on) g_my_scene_end = GetTickCount(); g_my_scene = on; }
     if (strcmp(cut, last)) { if (cut[0]) logf_("scene: cutscene %s here", cut); snprintf(last, sizeof last, "%s", cut); tries = 0; }
     if (!cut[0]) {
@@ -522,7 +830,8 @@ static void scene_skip(CPU* c, Scratch* s, const char* cut) {
     for (int i = 0; i < g_nseen_cut; i++) if (!strcmp(g_seen_cut[i], cut)) { seen = 1; break; }
     {   /* started together (a trigger fired with the other player, or they are in this very cutscene): watched together */
         static char together[32];
-        if (tries == 0 && strcmp(together, cut) && ((g_together_until && (int)(GetTickCount() - g_together_until) < 0) || !strcmp(g_remote.cut, cut)))
+        int in_it = 0; for (int i = 0; i < MAXPL; i++) if (g_have_remote_[i] && !strcmp(g_remote_[i].cut, cut)) { in_it = 1; g_pi = i; }
+        if (tries == 0 && strcmp(together, cut) && ((g_together_until && (int)(GetTickCount() - g_together_until) < 0) || in_it))
             { snprintf(together, sizeof together, "%s", cut); logf_("scene: %s plays here together with %s", cut, g_remote.name); }
         if (!strcmp(together, cut)) return;
     }
@@ -572,16 +881,22 @@ static void door_lua(CPU* c, Scratch* s, const char* name, const char* body) {
 static void scene_lock(CPU* c, Scratch* s) {
     static u32 tk; if (tk++ % 30) return;
     u64 me = g_local_ent;
-    static DWORD scene_end;   /* the lock holds 10 s past the cutscene: the scripted moments right after it (a tutorial) */
-    if (g_have_remote && g_remote.scene) scene_end = GetTickCount();
-    int in_scene = g_have_remote && (g_remote.scene || (scene_end && GetTickCount() - scene_end < 10000));
-    int on = me && g_have_remote && GetTickCount() - g_remote_tick < 1500 && g_remote.ingame && in_scene &&
-             !(g_remote.room && g_remote.room == room_now(c, s));   /* same room: they were both there when it began */
+    static DWORD scene_end[MAXPL];   /* the lock holds 10 s past the cutscene: the scripted moments right after it (a tutorial) */
+    int on[MAXPL] = { 0 }, who = -1;
+    for (int i = 0; i < MAXPL; i++) {
+        g_pi = i;
+        if (g_have_remote && g_remote.scene) scene_end[i] = GetTickCount();
+        int in_scene = g_have_remote && (g_remote.scene || (scene_end[i] && GetTickCount() - scene_end[i] < 10000));
+        on[i] = me && g_have_remote && GetTickCount() - g_remote_tick < 1500 && g_remote.ingame && in_scene &&
+                !(g_remote.room && g_remote.room == room_now(c, s));   /* same room: they were both there when it began */
+    }
     float mx = me ? rdf(me + E_POS_X) : 0, my = me ? rdf(me + E_POS_Y) : 0;
     int nlocked = 0;
     for (int k = 0; k < g_ndoors; k++) {
         Door* d = &g_doors[k];
-        int want = on && door_toward(d->ent, mx, my, g_remote.x, g_remote.y);
+        int want = 0;
+        for (int i = 0; i < MAXPL && !want; i++) if (on[i] && door_toward(d->ent, mx, my, g_remote_[i].x, g_remote_[i].y)) { want = 1; who = i; }
+        if (who >= 0) g_pi = who;
         if (want && !d->locked) {
             door_lua(c, s, d->name, door_open(d->comp) ? "L:CloseDoor() L:LockDoor()" : "L:LockDoor()");
             d->locked = 1; locked_save(); logf_("scene lock: %s locked (%s is in a scene %s)", d->name, g_remote.name, g_remote.cut);
@@ -591,10 +906,11 @@ static void scene_lock(CPU* c, Scratch* s) {
         }
         nlocked += d->locked;
     }
-    static int was;
-    if (nlocked && !was) ov_note("%s is in a cutscene ahead: the door opens when it ends", g_remote.name);
-    if (!nlocked && was) ov_note("%s is back in control: the way is open", g_remote.name);
+    static int was; static char was_who[17];
+    if (nlocked && !was) { snprintf(was_who, sizeof was_who, "%s", g_remote.name); ov_note("%s is in a cutscene ahead: the door opens when it ends", was_who); }
+    if (!nlocked && was) ov_note("%s is back in control: the way is open", was_who);
     was = nlocked > 0;
+    pi_focus();
 }
 static void doors_frame(CPU* c, Scratch* s, u64 G, int ingame) {
     if (ingame) door_trace(c, s, G);
@@ -855,6 +1171,7 @@ static u32 room_now(CPU* c, Scratch* s) {   /* Game.GetCurrentSubAreaId() hashed
 static int enemy_rx(const char* buf, int n) {
     const EnemyPkt* p = (const EnemyPkt*)buf;
     if (n < (int)offsetof(EnemyPkt, e) || p->magic != ENEMY_MAGIC) return 0;
+    if (g_rx_from != g_focus) return 1;   /* for now the enemies follow one other player */
     g_peer_room = p->room; g_peer_age = p->age_ms; g_peer_auth = p->auth; g_peer_px = p->px; g_peer_py = p->py;
     g_peer_room_tick = GetTickCount();
     for (int i = 0; i < p->n && i < EN_PER_PKT; i++) {
@@ -1051,7 +1368,7 @@ static void enemies_frame(CPU* c, Scratch* s, u64 G, u64 me, int ingame) {
                   gptr(ai_) ? *(u8*)(M + ai_ + 0x20) : 9, gptr(mv_) ? *(u8*)(M + mv_ + 0x20) : 9, ex, ey); }
         if (mine != own_get(e)) {
             if (mine) mirror_on(c, s, e);
-            else if (k < g_en_inn) {   /* start mirroring from where it is heease, no snap */
+            else if (k < g_en_inn) {   /* start mirroring from where it is here: ease, no snap */
                 g_en_disp[k][0] = ex; g_en_disp[k][1] = ey; g_en_disp[k][2] = rdf(e + E_POS_Z); g_en_hasdisp[k] = 1;
             }
             if (own_get(e) >= 0) logf_("enemies: %s -> %s", ent_name(e), mine ? "run here" : "mirrored from peer");
@@ -1134,7 +1451,7 @@ static void enemies_frame(CPU* c, Scratch* s, u64 G, u64 me, int ingame) {
         int k0 = pt * EN_PER_PKT, k = na - k0; if (k > EN_PER_PKT) k = EN_PER_PKT; if (k < 0) k = 0;
         pk.part = (u8)pt; pk.nparts = (u8)parts; pk.n = (u8)k;
         memcpy(pk.e, all + k0, k * sizeof(EnemyRec));
-        sendto(g_sock, (const char*)&pk, (int)(offsetof(EnemyPkt, e) + k * sizeof(EnemyRec)), 0, (struct sockaddr*)&g_peer, sizeof g_peer);
+        net_send((const char*)&pk, (int)(offsetof(EnemyPkt, e) + k * sizeof(EnemyRec)));
     }
     if (g_frame % 240 == 9)
         logv_("enemies: room %08x age %u peer_here %d elder %d | running %d, mirroring %d, peer reports %d%s",
@@ -1160,11 +1477,11 @@ void coop_shot_impl(CPU* c) {
         p.d[i] = c->x[3] ? rdf(c->x[3] + 4 * i) : 0;
         p.aux[i] = c->x[4] ? rdf(c->x[4] + 4 * i) : 0;
     }
-    for (int i = 0; i < 2; i++) sendto(g_sock, (const char*)&p, sizeof p, 0, (struct sockaddr*)&g_peer, sizeof g_peer);
+    for (int i = 0; i < 2; i++) net_send((const char*)&p, sizeof p);
 }
 
 /* on entry of the missile launch F_885430C(gun, origin*, dir*, entity, mv): forward the local player's missiles */
-/* missiles for friendly fitracked from launch (entity x3, movement x4 of F_885430C); damage in the CDamageInfo
+/* missiles for friendly fire: tracked from launch (entity x3, movement x4 of F_885430C); damage in the CDamageInfo
    at mv+0x348 (+0xF8) */
 #ifndef FN_ENT_DELETE
 #define FN_ENT_DELETE 0x8237C68ull
@@ -1175,12 +1492,12 @@ void coop_missile_impl(CPU* c) {
     M = c->mem;
     u64 gun = c->x[0];
     if (g_ntrk < 16 && c->x[3] && gun && (g_replaying || rd64(gun + 0x18) == g_local_ent)) {
-        g_trk[g_ntrk].e = c->x[3]; g_trk[g_ntrk].mv = c->x[4]; g_trk[g_ntrk].puppet = (u8)g_replaying;
+        g_trk[g_ntrk].e = c->x[3]; g_trk[g_ntrk].mv = c->x[4]; g_trk[g_ntrk].puppet = (u8)(g_replaying ? g_pi + 1 : 0);   /* whose */
         g_trk[g_ntrk].vt = rd64(c->x[3]); g_trk[g_ntrk].mvvt = rd64(c->x[4]); g_trk[g_ntrk].t = GetTickCount(); g_ntrk++;
     }
     if (g_replaying || !gun || !g_local_ent || rd64(gun + 0x18) != g_local_ent || g_sock == INVALID_SOCKET) return;
     MissilePkt p = { MISSILE_MAGIC, ++g_mis_seq, rd64(gun), c->x[4] ? *(u8*)(M + c->x[4] + 0x5F8) : 0 };
-    for (int i = 0; i < 2; i++) sendto(g_sock, (const char*)&p, sizeof p, 0, (struct sockaddr*)&g_peer, sizeof g_peer);
+    for (int i = 0; i < 2; i++) net_send((const char*)&p, sizeof p);
 }
 
 static void missiles_apply(CPU* c, Scratch* s, u64 pup) {
@@ -1254,27 +1571,43 @@ static void shots_apply(CPU* c, Scratch* s, u64 pup) {
 void coop_spawn_test_impl(CPU* c) {
     M = c->mem;
     if (c->x[0] & 1) return;
-    if (!g_puppet || !g_have_remote || !g_remote.ingame || GetTickCount() - g_remote_tick > 1000) return;
     u64 area = rd64(c->x[19] + 424);
     if (!area) return;
     float x0 = rdf(area + 64), y0 = rdf(area + 68), x1 = rdf(area + 72), y1 = rdf(area + 76);
-    float px = g_remote.x, py = g_remote.y + 100.f;   /* the middle of the body */
-    if (px >= x0 && px <= x1 && py >= y0 && py <= y1) c->x[0] = 1;
+    for (int i = 0; i < MAXPL; i++) {
+        if (!g_puppet_[i] || !pi_fresh(i, 1000)) continue;
+        float px = g_remote_[i].x, py = g_remote_[i].y + 100.f;   /* the middle of the body */
+        if (px >= x0 && px <= x1 && py >= y0 && py <= y1) { c->x[0] = 1; return; }
+    }
 }
 
 /* ---- friendly fire (shot step F_8ED21A4(shot, vec3* from, vec3* to) -> 1 = shot consumed; shot +0x70 owner
    handle, +0x14 damage, +0x10 charge factor (when flags +0x20 & 0x8000400)). The ff_hit hook asks coop_ff_hit on entry:
    a local shot whose step crosses the other player's body ends there and its damage goes over the network. ---- */
-static int seg_box(const float* a, const float* b, float x0, float y0, float x1, float y1) {
+/* where the step a -> b enters the box: 0..1 along the step, -1 = it misses */
+static float seg_t(const float* a, const float* b, float x0, float y0, float x1, float y1) {
     float t0 = 0, t1 = 1, d[2] = { b[0] - a[0], b[1] - a[1] }, lo[2] = { x0, y0 }, hi[2] = { x1, y1 };
     for (int i = 0; i < 2; i++) {
-        if (d[i] == 0) { if (a[i] < lo[i] || a[i] > hi[i]) return 0; continue; }
+        if (d[i] == 0) { if (a[i] < lo[i] || a[i] > hi[i]) return -1.f; continue; }
         float u0 = (lo[i] - a[i]) / d[i], u1 = (hi[i] - a[i]) / d[i];
         if (u0 > u1) { float t = u0; u0 = u1; u1 = t; }
         if (u0 > t0) t0 = u0; if (u1 < t1) t1 = u1;
-        if (t0 > t1) return 0;
+        if (t0 > t1) return -1.f;
     }
-    return 1;
+    return t0;
+}
+static int seg_box(const float* a, const float* b, float x0, float y0, float x1, float y1) { return seg_t(a, b, x0, y0, x1, y1) >= 0.f; }
+/* the first other player's body (not `skip`'s) the step a -> b reaches: their id, -1 none; *tt = where along the step */
+static int seg_first_peer(const float* a, const float* b, int skip, float* tt) {
+    int who = -1; float best = 2.f;
+    for (int i = 0; i < MAXPL; i++) {
+        const StatePkt* r = &g_remote_[i];
+        if (i == skip || !g_puppet_[i] || !pi_fresh(i, 1000) || r->dead || r->paused) continue;
+        float hy = r->form ? 90.f : 230.f, u = seg_t(a, b, r->x - 55.f, r->y, r->x + 55.f, r->y + hy);
+        if (u >= 0.f && u < best) { best = u; who = i; }
+    }
+    if (tt) *tt = best;
+    return who;
 }
 /* shooter's game: my shot stops at the other player's puppet. Target's game: the puppet's replayed shot that reaches me
    hurts me through my own ProcessDamage (life vt+0x188 with a CDamageInfo: F_88C5C74 init, F_88C6538 set damage,
@@ -1307,26 +1640,30 @@ static void ff_damage(CPU* c, Scratch* s, float dmg, const char* what, float pus
 }
 u64 coop_ff_hit_impl(u64 cp) {
     CPU* c = (CPU*)cp; M = c->mem;
-    if (!g_ff || !g_puppet || !g_local_ent || !g_have_remote || !g_remote.ingame || GetTickCount() - g_remote_tick > 1000) return 0;
+    if (!g_ff || !g_local_ent) return 0;
     u64 shot = c->x[0], h = rd64(shot + 0x70), owner = h ? rd64(h + 0x10) : 0;
     if (!owner) return 0;
     const float* a = (const float*)(M + c->x[1]); const float* b = (const float*)(M + c->x[2]);
-    if (owner == g_local_ent) {   /* my shot: it ends on the other player's body (not while dead or paused: no body there) */
-        if (g_remote.dead || g_remote.paused) return 0;
-        float px = g_remote.x, py = g_remote.y, hy = g_remote.form ? 90.f : 230.f;
-        return seg_box(a, b, px - 55.f, py, px + 55.f, py + hy);
-    }
-    if (owner != g_puppet) return 0;
+    /* a shot ends on the first player it reaches, whatever the beam (wave, plasma...): it never goes on to the next */
+    if (owner == g_local_ent)   /* my shot: it ends on another player's body (not while dead or paused: no body there) */
+        return seg_first_peer(a, b, -1, 0) >= 0;
+    int who = -1; for (int i = 0; i < MAXPL; i++) if (g_puppet_[i] && owner == g_puppet_[i] && pi_fresh(i, 1000)) who = i;
+    if (who < 0) return 0;
+    g_pi = who;
     for (int i = 0; i < g_nscr_ent; i++) {   /* the other player's shot ends on our scripted enemies, harmlessly */
         u64 e = g_scr_ent[i]; float ex = rdf(e + E_POS_X), ey = rdf(e + E_POS_Y);
         if (seg_box(a, b, ex - 120.f, ey - 20.f, ex + 120.f, ey + 300.f)) return 1;
     }
-    /* the other player's shot, replayed hedoes it reach me? */
+    /* another player's shot, replayed here: it ends on the first body it reaches, mine or a third player's (that one is
+       hurt in their own game: no damage here) */
     u64 me = g_local_ent;
     u64 G = rd64(rd64(GOT_GAME));
     int ball = rd64(G + G_PLAYER_CURRENT) == rd64(G + G_PLAYER_MORPH);
     float mx = rdf(me + E_POS_X), my = rdf(me + E_POS_Y), hy = ball ? 90.f : 230.f;
-    if (!seg_box(a, b, mx - 55.f, my, mx + 55.f, my + hy)) return 0;
+    float tp_, tm = seg_t(a, b, mx - 55.f, my, mx + 55.f, my + hy);
+    int other = seg_first_peer(a, b, who, &tp_);
+    if (other >= 0 && (tm < 0.f || tp_ < tm)) return 1;   /* someone else is in the way */
+    if (tm < 0.f) return 0;
     float dmg = rdf(shot + 0x14);
     if (rd32(shot + 0x20) & 0x8000400u) dmg *= rdf(shot + 0x10);
     Scratch s = { c->x[31] - 0x1000, c->x[31] - 0x1000 };
@@ -1336,8 +1673,7 @@ u64 coop_ff_hit_impl(u64 cp) {
 }
 static void missiles_ff_frame(CPU* c, Scratch* s, u64 G) {
     if (!g_ntrk) return;
-    if (!g_ff || !g_puppet || !g_local_ent) { g_ntrk = 0; return; }
-    if (g_remote.dead || g_remote.paused || GetTickCount() - g_remote_tick > 1000) return;   /* no body to hit: they fly on */
+    if (!g_ff || !g_local_ent) { g_ntrk = 0; return; }
     static u32 nlog; if (nlog++ % 60 == 0) logf_("ff: tracking %d missiles", g_ntrk);
     int ball = rd64(G + G_PLAYER_CURRENT) == rd64(G + G_PLAYER_MORPH);
     for (int i = 0; i < g_ntrk; ) {
@@ -1347,23 +1683,33 @@ static void missiles_ff_frame(CPU* c, Scratch* s, u64 G) {
         int hit = 0;
         if (alive) {
             float x = rdf(e + E_POS_X), y = rdf(e + E_POS_Y);
-            if (g_trk[i].puppet) {
+            if (g_trk[i].puppet) {   /* another player's missile, replayed here: it ends on me or on a third player */
+                g_pi = g_trk[i].puppet - 1;
                 float mx = rdf(g_local_ent + E_POS_X), my = rdf(g_local_ent + E_POS_Y), hy = ball ? 90.f : 230.f;
-                if (x > mx - 70.f && x < mx + 70.f && y > my - 20.f && y < my + hy) {
+                for (int k = 0; k < MAXPL && !hit; k++) {
+                    const StatePkt* r = &g_remote_[k];
+                    if (k == g_pi || !g_puppet_[k] || !pi_fresh(k, 1000) || r->dead || r->paused) continue;
+                    float rh = r->form ? 90.f : 230.f;
+                    hit = x > r->x - 70.f && x < r->x + 70.f && y > r->y - 20.f && y < r->y + rh;   /* hurt in their game */
+                }
+                if (!hit && x > mx - 70.f && x < mx + 70.f && y > my - 20.f && y < my + hy) {
                     float dmg = rdf(g_trk[i].mv + 0x348 + 0xF8);
                     if (!(dmg > 0.f && dmg < 1000.f)) dmg = 30.f;
                     ff_damage(c, s, dmg, "missile", mx - g_remote.x); hit = 1;
                 }
-            } else {
-                float px = g_remote.x, py = g_remote.y, hy = g_remote.form ? 90.f : 230.f;
+            } else for (int k = 0; k < MAXPL && !hit; k++) {   /* mine: it ends on another player's body */
+                const StatePkt* r = &g_remote_[k];
+                if (!g_puppet_[k] || !pi_fresh(k, 1000) || r->dead || r->paused) continue;
+                float px = r->x, py = r->y, hy = r->form ? 90.f : 230.f;
                 hit = x > px - 70.f && x < px + 70.f && y > py - 20.f && y < py + hy;
             }
             if (hit) { u64 a2[2] = { e, 0 }; gcall(c, s, FN_ENABLE, a2, 2, 0, 0, 0); u64 a1[1] = { e }; gcall(c, s, FN_ENT_DELETE, a1, 1, 0, 0, 0); }
         }
         if (!alive || hit) g_trk[i] = g_trk[--g_ntrk]; else i++;
     }
+    pi_focus();
 }
-/* shared death / hardcomy own death is told to the others; theirs takes me down (the player life Kill
+/* shared death / hardcore: my own death is told to the others; theirs takes me down (the player life Kill
    F_916EA18, the game's normal death: Game Over, then my own checkpoint). A death caused by the other's is not sent
    back. Taken down only while in game and alive; a death that comes during my cutscene or a pause waits for it. */
 static void death_rule_frame(CPU* c, Scratch* s, u64 ent, int ingame, int dead) {
@@ -1380,9 +1726,10 @@ static void death_rule_frame(CPU* c, Scratch* s, u64 ent, int ingame, int dead) 
     }
     if (!ingame || !ent || g_local_paused || g_local_cutscene) return;
     InterlockedExchange(&g_death_in, 0); in_at = 0;
+    g_pi = (int)g_death_from & 3;
     u64 lf = rd64(ent + 0x1B8); if (!gptr(lf)) return;
     by_peer = 1;
-    ov_note(g_dm == 2 ? "%s went down. Hardcoeveryone goes down" : "%s went down. Shared death: everyone goes down", g_remote.name);
+    ov_note(g_dm == 2 ? "%s went down. Hardcore: everyone goes down" : "%s went down. Shared death: everyone goes down", g_remote.name);
     *(float*)(M + lf + 0x54) = 0.f;
     u64 a[1] = { lf }; gcall(c, s, 0x916EA18ull, a, 1, 0, 0, 0);
     logf_("death: %s went down -> taken down here (%s)", g_remote.name, DEATH_MODES[g_dm]);
@@ -1390,7 +1737,7 @@ static void death_rule_frame(CPU* c, Scratch* s, u64 ent, int ingame, int dead) 
 static void ff_frame(void) {   /* the other player shot me: lose energy, never below 1 */
     for (int i = 0; i < g_evn; i++) {
         if (g_evq[i].kind != EVT_FF_HIT) continue;
-        g_evq[i].kind = 0;
+        g_evq[i].kind = 0; g_pi = g_evq_from[i];
         if (!g_ff || !g_local_ent) continue;
         u64 lf = rd64(g_local_ent + 0x1C0);
         if (!lf) continue;
@@ -1451,16 +1798,24 @@ static void pickups_frame(CPU* c, Scratch* s, u64 G, int ingame) {
 }
 
 /* ---- puppet ---- */
-static u64 g_puppet;           /* entity, 0 = none */
-static u64 g_puppet_scn;       /* scenario object the puppet was made in */
-static int g_spawn_tries;
-
-static u64 g_ball;             /* morph ball puppet (second entity, like the game's own samus/morphball pair) */
-static int g_pup_form = -1;     /* form currently shown: 0 samus, 1 ball, -1 unknown */
-static const char BALL_NAME[] = "CoopPeerBall";
-int coop_is_puppet_impl(u64 e) { return e && (e == g_puppet || e == g_ball); }
+/* per other player (g_pi): their Samus puppet (g_puppet, declared above), the scenario it was made in, its morph ball
+   (a second entity, like the game's own samus/morphball pair) and the form shown (0 samus, 1 ball, -1 unknown) */
+static u64 g_puppet_scn_[MAXPL]; static int g_spawn_tries_[MAXPL];
+static u64 g_ball_[MAXPL]; static int g_pup_form_[MAXPL] = { -1, -1, -1, -1 };
+#define g_puppet_scn  (g_puppet_scn_[g_pi])
+#define g_spawn_tries (g_spawn_tries_[g_pi])
+#define g_ball        (g_ball_[g_pi])
+#define g_pup_form    (g_pup_form_[g_pi])
+int coop_is_puppet_impl(u64 e) {
+    if (!e) return 0;
+    for (int i = 0; i < MAXPL; i++) if (e == g_puppet_[i] || e == g_ball_[i]) return 1;
+    return 0;
+}
 u64 coop_is_puppet_life_impl(u64 l) {
-    return l && ((g_puppet && l == rd64(g_puppet + 0x1C0)) || (g_ball && l == rd64(g_ball + 0x1C0)));
+    if (!l) return 0;
+    for (int i = 0; i < MAXPL; i++)
+        if ((g_puppet_[i] && l == rd64(g_puppet_[i] + 0x1C0)) || (g_ball_[i] && l == rd64(g_ball_[i] + 0x1C0))) return 1;
+    return 0;
 }
 /* ---- scenario triggers (dispatcher F_8A63E80(trigger component, event kind, entity); the trigger's entity is the
    component's owner +0x30): the puppet never sets one off; one the local player sets off during or just after a
@@ -1487,7 +1842,7 @@ int coop_is_puppet_impl(u64 e);
 static void trig_frame(CPU* c, Scratch* s, u64 G, int ingame) {
     for (int i = 0; i < g_evn; i++) {
         if (g_evq[i].kind != EVT_TRIGGER) continue;
-        g_evq[i].kind = 0;
+        g_evq[i].kind = 0; g_pi = g_evq_from[i];
         char nm[48]; snprintf(nm, sizeof nm, "%s", g_evq[i].name);
         char* h = strchr(nm, '#'); u32 idx = h ? (u32)atoi(h + 1) : 0; if (h) *h = 0;
         int k; for (k = 0; k < g_nrtrig && strcmp(g_rtrig[k], nm); k++) ;
@@ -1545,18 +1900,24 @@ u64 coop_trigger_impl(u64 cp) {
    puppet (the ball one while the remote player is rolled up) */
 static u64 g_local_samus_for_target;
 u64 coop_target_impl(u64 e) {
-    if (!M || !g_puppet || !g_have_remote || !g_remote.ingame || g_remote.paused || g_remote.dead || GetTickCount() - g_remote_tick > 1000) return 0;
+    if (!M) return 0;
     u64 me = g_local_ent;
-    if (!me || e == me || e == g_puppet || e == g_ball || !rd64(e + 0x240)) return 0;
+    if (!me || e == me || coop_is_puppet_impl(e) || !rd64(e + 0x240)) return 0;
     {   /* never an E.M.M.I.: catching the puppet runs its capture sequence (fade out, ...) for a body that is not the player */
         const char* nm = ent_name(e);
         if (nm && (strstr(nm, "mmy") || strstr(nm, "MMY") || strstr(nm, "Emmi") || strstr(nm, "EMMI"))) return 0;
     }
-    u64 pup = g_remote.form && g_ball ? g_ball : g_puppet;
+    /* the nearest player: me (0 = the game's own choice) or one of the others' puppets */
     float ex = rdf(e + E_POS_X), ey = rdf(e + E_POS_Y);
-    float dl = (rdf(me + E_POS_X) - ex) * (rdf(me + E_POS_X) - ex) + (rdf(me + E_POS_Y) - ey) * (rdf(me + E_POS_Y) - ey);
-    float dp = (g_remote.x - ex) * (g_remote.x - ex) + (g_remote.y - ey) * (g_remote.y - ey);
-    return dp < dl ? pup : 0;
+    float best = (rdf(me + E_POS_X) - ex) * (rdf(me + E_POS_X) - ex) + (rdf(me + E_POS_Y) - ey) * (rdf(me + E_POS_Y) - ey);
+    u64 pick = 0;
+    for (int i = 0; i < MAXPL; i++) {
+        const StatePkt* r = &g_remote_[i];
+        if (!g_puppet_[i] || !pi_fresh(i, 1000) || r->paused || r->dead) continue;
+        float dp = (r->x - ex) * (r->x - ex) + (r->y - ey) * (r->y - ey);
+        if (dp < best) { best = dp; pick = r->form && g_ball_[i] ? g_ball_[i] : g_puppet_[i]; }
+    }
+    return pick;
 }
 
 #define BALL_DISABLE "'MOVEMENT','COLLISION','LISTENER','FIRE','GUN'"
@@ -1602,13 +1963,17 @@ static u64 ball_node(CPU* c, Scratch* s, u64 e) {
 /* damage flash on the puppet: the TIMELINE events "ondamage" (0.3 s) then "oninvulnerable" (F_9169F0C;
    play F_8D81828(entity, u64* crc, 0), stop F_8D8194C(entity, u64* crc); crcs at 0x9652058 / 0x9652060) */
 static void hurt_apply(CPU* c, Scratch* s, u64 e, u8 want) {
-    static u8 shown; static u64 on;
+    static u8 shown_[MAXPL]; static u64 on_[MAXPL];
+#define shown (shown_[g_pi])
+#define on (on_[g_pi])
     if (e != on) shown = 0;
     if (want == shown || !e) return;
     static const u64 crc[3] = { 0, 0x9652058ull, 0x9652060ull };
     if (shown && on) { u64 a[2] = { on, crc[shown] }; gcall(c, s, 0x8D8194Cull, a, 2, 0, 0, 0); }
     if (want) { u64 a[3] = { e, crc[want], 0 }; gcall(c, s, 0x8D81828ull, a, 3, 0, 0, 0); }
     shown = want; on = e;
+#undef shown
+#undef on
 }
 
 static void ball_frame(CPU* c, Scratch* s, u64 G) {
@@ -1637,9 +2002,10 @@ static void ball_frame(CPU* c, Scratch* s, u64 G) {
     }
 }
 
-static int g_reloaded;   /* this game left gameplay (death, load): puppets found afterwards are stale, make new ones */
+static int g_reloaded_[MAXPL];   /* this game left gameplay (death, load): puppets found afterwards are stale, make new ones */
+#define g_reloaded (g_reloaded_[g_pi])
 static void puppet_delete(CPU* c, Scratch* s, u64 e) {
-    if (!e) return;
+    if (!e || !gptr(e)) return;
     u64 a2[2] = { e, 0 }; gcall(c, s, FN_ENABLE, a2, 2, 0, 0, 0);
     u64 a1[1] = { e }; gcall(c, s, FN_ENT_DELETE, a1, 1, 0, 0, 0);
 }
@@ -1647,9 +2013,13 @@ static void puppet_delete(CPU* c, Scratch* s, u64 e) {
    "death_short" on the puppet, then the puppet is hidden and a "zero suit" + "dead suit parts" pair plays deathleft /
    deathright where it stood. We spawn our own pair (charclasses samuszerolow 0x7A7C3DD8, samus_deadsuit 0x7A7C3DE0),
    so the local player's death props are never touched. Camera, fade, music and game over stay local. ---- */
-static u64 g_dz, g_ds;   /* our death props */
-static float g_death_rise;   /* how far the dying puppet (then its props) has floated up */
-static float g_death_base[4];
+static u64 g_dz_[MAXPL], g_ds_[MAXPL];   /* our death props, per other player */
+static float g_death_rise_[MAXPL];   /* how far the dying puppet (then its props) has floated up */
+static float g_death_base_[MAXPL][4];
+#define g_dz (g_dz_[g_pi])
+#define g_ds (g_ds_[g_pi])
+#define g_death_rise (g_death_rise_[g_pi])
+#define g_death_base (g_death_base_[g_pi])
 #define CRC_DEATH_SHORT 0x25ECBADF5AB6DB03ull
 #define CRC_DEATHLEFT   0xDD8B692BA1A43D3Cull
 #define CRC_DEATHRIGHT  0x6525F0D565F1E1F9ull
@@ -1679,8 +2049,9 @@ static void timeline_play(CPU* c, Scratch* s, u64 e, u64 crc) {
 }
 static int g_death_only;   /* debug: 1 = zero suit only, 2 = parts only */
 static void death_swap(CPU* c, Scratch* s, u64 G, u64 P) {
-    g_dz = death_prop(c, s, G, "CoopDeadZero", 0x7A7C3DD8ull);
-    g_ds = death_prop(c, s, G, "CoopDeadParts", 0x7A7C3DE0ull);
+    char nz[24], np[24]; snprintf(nz, sizeof nz, "CoopDeadZero%d", g_pi); snprintf(np, sizeof np, "CoopDeadParts%d", g_pi);
+    g_dz = death_prop(c, s, G, nz, 0x7A7C3DD8ull);
+    g_ds = death_prop(c, s, G, np, 0x7A7C3DE0ull);
     u64 v = sc_alloc(s, 32); float* pv = (float*)(M + v);
     pv[0] = rdf(P + E_POS_X); pv[1] = rdf(P + E_POS_Y) - (g_remote.form ? 110.f : 0.f); pv[2] = rdf(P + E_POS_Z); pv[3] = 0;
     g_death_base[0] = pv[0]; g_death_base[1] = pv[1] - g_death_rise; g_death_base[2] = pv[2];   /* the rise continues from here */
@@ -1724,7 +2095,7 @@ static int screen_center(CPU* c, Scratch* s, float* x, float* y) {
 static void death_float(CPU* c, Scratch* s, u64 P, DWORD t, int swapped) {
     /* 0-1 s: glide from where it died to the middle of my screen (my Samus + 150 up: the camera follows her);
        then rise 60 units a second */
-    static float from[3];
+    static float from_[MAXPL][3]; float* from = from_[g_pi];
     if (t < 20) { from[0] = rdf(P + E_POS_X); from[1] = rdf(P + E_POS_Y); from[2] = rdf(P + E_POS_Z); }
     float cx = from[0], cy = from[1];
     if (screen_center(c, s, &cx, &cy)) cy -= 100.f;   /* body centred, not the feet */
@@ -1759,13 +2130,17 @@ static void death_props_off(CPU* c, Scratch* s) {
     for (int i = 0; i < 2; i++) if (es[i]) { u64 a[2] = { es[i], 0 }; gcall(c, s, FN_ENABLE, a, 2, 0, 0, 0); }
 }
 
-static int g_wait_gone = 1;   /* also at module load: a reused puppet may carry old state (death glow, camera shake) */
+static int g_wait_gone_[MAXPL] = { 1, 1, 1, 1 };   /* also at module load: a reused puppet may carry old state (death glow, camera shake) */
+#define g_wait_gone (g_wait_gone_[g_pi])
 /* ---- the other player on the minimap (CMinimapManager = *(G+8744); custom markers at mgr+0xD643F0: values
    (280 bytes each), ids u32*, count u32; F_8EAA584(mgr, type, float pos[2]*, CStrId* target, slot) -> id;
    F_8EA59A0(mgr, el, 0) refreshes the icon; F_8EAAA48(mgr, id) deletes). Markers are saved with the game: ours uses the
    rarest type and is removed whenever it isn't needed; leftovers of that type are cleared at start. ---- */
 #define MK_TYPE 8u
-static u32 g_mk_id; static int g_mk_on, g_mk_swept, g_mk_selfdel;
+static u32 g_mk_id_[MAXPL]; static int g_mk_on_[MAXPL], g_mk_swept, g_mk_selfdel;
+#define g_mk_id (g_mk_id_[g_pi])
+#define g_mk_on (g_mk_on_[g_pi])
+static int mk_owner(u64 mgr, u64 el);
 static u64 mk_mgr(u64 G) { u64 m = rd64(G + 8744); return gptr(m) ? m : 0; }
 static u64 mk_find(u64 mgr, u32 id) {
     u64 vals = rd64(mgr + 0xD643F0), ids = rd64(mgr + 0xD643F0 + 8); u32 n = rd32(mgr + 0xD643F0 + 16);
@@ -1840,11 +2215,12 @@ static u64 mk_def(u64 mgr, u64 idptr) {
 void coop_marker_draw_impl(CPU* c) {
     M = c->mem;
     u64 el = c->x[20], mgr = c->x[19];
-    if (!g_mk_on || !gptr(el) || rd32(el) != MK_TYPE || mk_find(mgr, g_mk_id) != el) return;
+    if (!gptr(el) || rd32(el) != MK_TYPE) return;
+    int who = mk_owner(mgr, el); if (who < 0) return;
     u64 main = c->x[24], back = c->x[26];
-    u64 own = coop_icon_def(mgr, g_remote.slot);   /* our helmet icon when the icon mod is installed */
+    u64 own = coop_icon_def(mgr, g_remote_[who].slot);   /* our helmet icon when the icon mod is installed */
     u64 d0 = own ? own : mk_def(mgr, 0x9D0EF28ull), d2 = mk_def(mgr, 0x9D2D920ull);
-    const float* rgb = slot_rgb(g_remote.slot);
+    const float* rgb = slot_rgb(g_remote_[who].slot);
     static const float white[3] = { 1.f, 1.f, 1.f };   /* the helmet in its own colours; the glow carries the player colour */
     if (gptr(main) && d0) { *(u64*)(M + main) = d0; memcpy(M + main + 32, white, 12); }
     if (gptr(back) && d2) { *(u64*)(M + back) = d2; memcpy(M + back + 32, rgb, 12); }
@@ -1857,18 +2233,24 @@ void coop_selficon_impl(CPU* c) {   /* my own minimap helmet: glow in my colour 
     if (own) { *(u64*)(M + node + 12) = own; static const float w[3] = { 1, 1, 1 }; memcpy(M + node + 12 + 32, w, 12); }
     if (g_slot != 1) memcpy(M + node + 2812 + 32, slot_rgb(g_slot), 12);
 }
+static int mk_owner(u64 mgr, u64 el) {   /* whose marker this element is (-1: not ours) */
+    for (int i = 0; i < MAXPL; i++) if (g_mk_on_[i] && mk_find(mgr, g_mk_id_[i]) == el) return i;
+    return -1;
+}
+static int mk_ours(u32 id) { for (int i = 0; i < MAXPL; i++) if (g_mk_on_[i] && g_mk_id_[i] == id) return 1; return 0; }
 u64 coop_marker_del_impl(u64 id) {
-    return g_mk_on && !g_mk_selfdel && (u32)id == g_mk_id;   /* nobody but us removes the other player's marker */
+    return !g_mk_selfdel && mk_ours((u32)id);   /* nobody but us removes the other players' markers */
 }
 u64 coop_marker_delall_impl(u64 cp) {   /* "remove all": every marker except the other player's */
     CPU* c = (CPU*)cp; M = c->mem;
-    if (!g_mk_on) return 0;
+    int any = 0; for (int i = 0; i < MAXPL; i++) any |= g_mk_on_[i];
+    if (!any) return 0;
     u64 mgr = c->x[0], lr = c->x[30], sp = c->x[31];
     Scratch s = { sp - 0x1000, sp - 0x1000 };
     for (int guard = 0; guard < 16; guard++) {
         u64 vals = rd64(mgr + 0xD643F0), ids = rd64(mgr + 0xD643F0 + 8); u32 n = rd32(mgr + 0xD643F0 + 16), id = 0;
         if (!gptr(vals) || !gptr(ids) || n > 64) break;
-        for (u32 i = 0; i < n; i++) { u32 k = rd32(ids + 4 * i); if (k != g_mk_id) { id = k; break; } }
+        for (u32 i = 0; i < n; i++) { u32 k = rd32(ids + 4 * i); if (!mk_ours(k)) { id = k; break; } }
         if (!id) break;
         u64 a[2] = { mgr, id }; gcall(c, &s, 0x8EAAA48ull, a, 2, 0, 0, 0);
     }
@@ -1928,7 +2310,8 @@ u64 coop_label_text_impl(u64 cp) {
     return 1;
 }
 
-static u64 g_name_strid; static int g_hover_in, g_peer_hover; static u32 g_peer_hover_frame;
+static u64 g_name_strid; static int g_hover_in; static volatile int g_peer_hover; static u32 g_peer_hover_frame;   /* hover: player id + 1 */
+static volatile int g_tp_to;   /* the player teleported to (id) */
 /* ---- teleport to the other player (map: A on their marker). Once a minute, same area, not while they are in Morph
    Ball (a tunnel), in a scene or dead. The map is closed first (+ press injected by coop_input); the move happens on
    the first running frame: the local Samus gets their position (entity SETPOS) and the camera snaps (F_90E96CC, as
@@ -1939,6 +2322,7 @@ static u64 g_name_strid; static int g_hover_in, g_peer_hover; static u32 g_peer_
 static volatile int g_tp_press, g_tp_inject;
 static int g_tp_pending; static DWORD g_tp_asked, g_tp_last;
 static char g_my_scenario[24];
+static void tp_frame_(CPU* c, Scratch* s, u64 G, u64 me, int ingame, DWORD now);
 static int tp_wait_s(void) { DWORD now = GetTickCount(); return g_tp_last && now - g_tp_last < TP_COOLDOWN ? (int)((TP_COOLDOWN - (now - g_tp_last) + 999) / 1000) : 0; }
 static const char* tp_refusal(void) {
     if (!g_tp) return "- teleport is off in this room";
@@ -1951,6 +2335,12 @@ static const char* tp_refusal(void) {
 }
 static void tp_frame(CPU* c, Scratch* s, u64 G, u64 me, int ingame) {
     DWORD now = GetTickCount();
+    int keep = g_pi; g_pi = g_tp_to & 3;
+    tp_frame_(c, s, G, me, ingame, now);
+    g_pi = keep;
+
+}
+static void tp_frame_(CPU* c, Scratch* s, u64 G, u64 me, int ingame, DWORD now) {
     if (g_tp_press) {
         g_tp_press = 0;
         const char* why = tp_refusal(); int w = tp_wait_s();
@@ -1999,7 +2389,8 @@ u64 coop_map_caption_impl(u64 cp) {
         u64 f[1] = { w }; gcall(c, &s, FN_WSTR_FREE, f, 1, 0, 0, 0);
     }
     static char last[64]; static int peer_last;
-    int peer = g_peer_hover;   /* set by the hover check while the cursor rests on their marker */
+    int peer = g_peer_hover;   /* set by the hover check while the cursor rests on a player's marker (id + 1) */
+    if (peer) g_pi = peer - 1;
     if (strcmp(t, last) || peer != peer_last) logv_("map: caption \"%s\"%s (menu %llx)", t, peer ? " - their marker" : "", (unsigned long long)menu);
     snprintf(last, sizeof last, "%s", t); peer_last = peer;
     const char* want = 0;
@@ -2015,18 +2406,22 @@ u64 coop_map_caption_impl(u64 cp) {
     if (want && strcmp(t, want)) {
         u64 a[2] = { menu + 1232, str_src(&s, want) }; gcall(c, &s, FN_STR_ASSIGN, a, 2, 0, 0, 0);
     }
+    pi_focus();
     c->x[30] = lr; c->x[31] = sp; c->x[0] = menu;
     return 0;
 }
 u64 coop_marker_hover_impl(u64 cp) {
     CPU* c = (CPU*)cp; M = c->mem;
-    if (g_hover_in || !g_mk_on) return 0;
+    int any = 0; for (int i = 0; i < MAXPL; i++) any |= g_mk_on_[i];
+    if (g_hover_in || !any) return 0;
     u64 lr = c->x[30], sp = c->x[31];
     Scratch s = { sp - 0x1000, sp - 0x1000 };
     g_hover_in = 1; u64 a[1] = { c->x[0] }; u64 r = gcall(c, &s, 0x8B02628ull, a, 1, 0, 0, 0); g_hover_in = 0;
     c->x[30] = lr; c->x[31] = sp;
     int peer = gptr(r) && rd32(r) == MK_TYPE;
-    g_peer_hover = peer; g_peer_hover_frame = g_frame;   /* the caption (map_caption) shows their name */
+    int who = -1;
+    if (peer) { u64 G = rd64(rd64(GOT_GAME)), mgr = G ? mk_mgr(G) : 0; who = mgr ? mk_owner(mgr, r) : -1; }
+    g_peer_hover = who + 1; g_peer_hover_frame = g_frame;   /* the caption (map_caption) shows their name */
     c->x[0] = peer ? 0 : r;
     return 1;
 }
@@ -2112,7 +2507,7 @@ static int coop_input(SwrPad* p) {
     static u64 prev;
     int hov = g_peer_hover;
     u64 b = p->buttons;
-    if (g_tp && hov && (b & PAD_A) && !(prev & PAD_A)) g_tp_press = 1;
+    if (g_tp && hov && (b & PAD_A) && !(prev & PAD_A)) { g_tp_to = hov - 1; g_tp_press = 1; }
     prev = b;
     if (g_tp && hov) p->buttons &= ~PAD_A;
     if (g_tp_inject > 0) { if (g_tp_inject > 3) p->buttons |= PAD_PLUS; else p->buttons &= ~PAD_PLUS; g_tp_inject--; }
@@ -2125,7 +2520,12 @@ static int coop_input(SwrPad* p) {
 typedef struct { char name[17]; u8 slot, connected, paused, boss, dead, self, ingame, have_inv; u16 life, life_max, mis, mis_max, pb, pb_max, ae, ae_max; } CoopCard;
 static SRWLOCK g_ui = SRWLOCK_INIT;
 static CoopCard g_cards[4]; static int g_ncards; static char g_status[96]; static int g_hud_hidden;
-static struct { char name[17]; int name_set; int port; char peer[64]; int net_set; int room_dirty; char chat[101]; int chat_set; } g_pend;
+static struct { char name[17]; int name_set; int port; char peer[64]; int net_cmd, net_arg; int room_dirty; char chat[101]; int chat_set; } g_pend;
+enum { CMD_NONE, CMD_OPEN, CMD_CLOSE, CMD_CONNECT, CMD_DISCONNECT, CMD_KICK, CMD_BAN, CMD_UNKICK, CMD_UNBAN, CMD_ROLE };
+/* what the ONLINE tab shows of the session (filled on the game thread) */
+typedef struct { int id; u8 slot, me, host; char name[17], addr[24]; } LobbyRow;
+typedef struct { int net, peer_ok, connected, n, nkicked, nbanned; LobbyRow row[MAXPL]; Blocked kicked[16], banned[32]; } LobbyView;
+static LobbyView g_lobby;
 /* chat (render thread draws, game thread receives and sends; under g_ui) */
 #define CHAT_N 8
 typedef struct { char name[17]; u8 slot; char text[101]; DWORD t; } ChatLine;
@@ -2161,7 +2561,7 @@ static void room_send(int copies) {
     if (copies > 1) rev++;
     RoomPkt r; memset(&r, 0, sizeof r); r.magic = ROOM_MAGIC; r.rev = rev;
     r.ff = (u8)g_ff; r.fk = (u8)g_fk; r.sb = (u8)g_sb; r.si = (u8)g_si; r.dm = (u8)g_dm; r.tp = (u8)g_tp; snprintf(r.host, sizeof r.host, "%s", g_name);
-    for (int i = 0; i < copies; i++) sendto(g_sock, (const char*)&r, sizeof r, 0, (struct sockaddr*)&g_peer, sizeof g_peer);
+    for (int i = 0; i < copies; i++) net_send((const char*)&r, sizeof r);
 }
 static void room_frame(int fresh) {
     int dirty; AcquireSRWLockExclusive(&g_ui); dirty = g_pend.room_dirty; g_pend.room_dirty = 0; ReleaseSRWLockExclusive(&g_ui);
@@ -2190,61 +2590,88 @@ static void room_frame(int fresh) {
 }
 
 static void ov_frame(const StatePkt* me) {
+    int any_fresh = 0;
+    for (g_pi = 0; g_pi < MAXPL; g_pi++) {
     int fresh = g_have_remote && GetTickCount() - g_remote_tick < 4000;
+    any_fresh |= fresh;
     {   /* the other player joined / left */
-        static int was; static char who[17];
+        static int was_[MAXPL]; static char who_[MAXPL][17];
+        int* was_p = &was_[g_pi]; char* who = who_[g_pi];
+#define was (*was_p)
         if (fresh && !was) {   /* not right after a module (re)load: they were already here */
             if (GetTickCount() - g_load_tick > 3000) ov_note("%s joined", g_remote.name);
             g_remote_joined = GetTickCount();
         }
         if (!fresh && was) ov_note("%s left", who);
-        if (fresh) snprintf(who, sizeof who, "%s", g_remote.name);
+        if (fresh) snprintf(who, 17, "%s", g_remote.name);
         was = fresh;
+#undef was
     }
     {   /* shared_bosses=0: each fights their own boss; tell the other player */
-        static u8 was_boss;
+        static u8 was_boss_[MAXPL]; static DWORD since_[MAXPL]; static u8 cand_[MAXPL];
+#define was_boss (was_boss_[g_pi])
+#define since (since_[g_pi])
+#define cand (cand_[g_pi])
         /* debounced: the flag must hold 3 s, and not in the first seconds after they join */
-        static DWORD since; static u8 cand; DWORD nw = GetTickCount();
+        DWORD nw = GetTickCount();
         if (!fresh || !g_remote.ingame) { cand = was_boss; since = nw; }
         else if (g_remote.boss != cand) { cand = g_remote.boss; since = nw; }
         if (fresh && g_remote.ingame && cand != was_boss && nw - since > 3000 && nw - g_remote_joined > 8000) {
             was_boss = cand;
             ov_note(was_boss ? "%s is fighting a boss" : "%s finished a boss fight", g_remote.name);
         }
+#undef was_boss
+#undef since
+#undef cand
     }
     {   /* the other player changed their name */
-        static char known[17];
+        static char known_[MAXPL][17]; char* known = known_[g_pi];
         if (fresh && known[0] && strcmp(known, g_remote.name)) ov_note("%s renamed to %s", known, g_remote.name);
-        if (fresh) snprintf(known, sizeof known, "%s", g_remote.name);
+        if (fresh) snprintf(known, 17, "%s", g_remote.name);
     }
-    room_frame(fresh);
+    }
+    pi_focus();
+    room_frame(any_fresh);
     {   /* chat to send (typed on the render thread) */
         char msg[101] = "";
         AcquireSRWLockExclusive(&g_ui); if (g_pend.chat_set) { memcpy(msg, g_pend.chat, sizeof msg); g_pend.chat_set = 0; } ReleaseSRWLockExclusive(&g_ui);
         if (msg[0]) {
             ChatPkt cp; memset(&cp, 0, sizeof cp); cp.magic = CHAT_MAGIC; cp.seq = ++g_chat_seq; cp.slot = (u8)g_slot;
             snprintf(cp.name, sizeof cp.name, "%s", g_name); snprintf(cp.text, sizeof cp.text, "%s", msg);
-            for (int i = 0; i < 3; i++) sendto(g_sock, (const char*)&cp, sizeof cp, 0, (struct sockaddr*)&g_peer, sizeof g_peer);
+            for (int i = 0; i < 3; i++) net_send((const char*)&cp, sizeof cp);
             chat_add(g_name, g_slot, msg); logf_("chat: %s: %s", g_name, msg);
         }
     }
     {   /* the ONLINE tab's changes */
-        char nn[17] = ""; int net = 0;
+        char nn[17] = ""; int cmd, arg, port; char peer[64];
         AcquireSRWLockExclusive(&g_ui);
         if (g_pend.name_set) { memcpy(nn, g_pend.name, sizeof nn); g_pend.name_set = 0; }
-        if (g_pend.net_set) { g_port = g_pend.port; snprintf(g_peer_text, sizeof g_peer_text, "%s", g_pend.peer); g_pend.net_set = 0; net = 1; }
+        cmd = g_pend.net_cmd; arg = g_pend.net_arg; port = g_pend.port; memcpy(peer, g_pend.peer, sizeof peer); g_pend.net_cmd = 0;
         ReleaseSRWLockExclusive(&g_ui);
         if (nn[0]) { snprintf(g_name, sizeof g_name, "%s", nn); ini_set("name", g_name); ov_note("You are now %s", g_name); }
-        if (net) {
-            ini_set_int("port", g_port); ini_set("peer", g_peer_text);
-            net_open(); g_have_remote = 0;
-            ov_note("Connecting to %s", g_peer_text);
+        switch (cmd) {
+        case CMD_OPEN:
+            g_port = port; ini_set_int("port", g_port);
+            if (net_host(g_port)) ov_note("Server open on UDP %d", g_port);
+            break;
+        case CMD_CLOSE: net_stop(1); ov_note("Server closed"); logf_("session: server closed"); break;
+        case CMD_CONNECT:
+            snprintf(g_join_text, sizeof g_join_text, "%s", peer); ini_set("join", g_join_text);
+            if (net_join(g_join_text, 0)) ov_note("Connecting to %s...", g_join_text);
+            break;
+        case CMD_DISCONNECT: net_stop(1); ov_note("Disconnected"); logf_("session: disconnected"); break;
+        case CMD_KICK: kick_or_ban(arg, 0); break;
+        case CMD_BAN: kick_or_ban(arg, 1); break;
+        case CMD_UNKICK: unblock(0, arg); break;
+        case CMD_UNBAN: unblock(1, arg); break;
+        case CMD_ROLE: if (g_net != NET_OFF) { net_stop(1); ov_note(arg ? "Left the server: you host now" : "Server closed: you join now"); } break;
         }
     }
     if (g_frame % 10) return;
     /* one card per other player (this player's own state is on the game's HUD), in slot order */
     CoopCard pl[3]; memset(pl, 0, sizeof pl); int n = 0;
-    if (g_have_remote) {
+    for (g_pi = 0; g_pi < MAXPL && n < 3; g_pi++) if (g_have_remote && g_pi != g_my_id) {
+        int fresh = GetTickCount() - g_remote_tick < 4000;
         CoopCard* b = &pl[n++];
         snprintf(b->name, sizeof b->name, "%s", g_remote.name); b->slot = g_remote.slot ? g_remote.slot : (u8)(g_slot == 1 ? 2 : 1);
         b->connected = (u8)fresh; b->paused = g_remote.paused; b->boss = g_remote.boss; b->dead = g_remote.dead && g_remote.ingame;
@@ -2252,11 +2679,26 @@ static void ov_frame(const StatePkt* me) {
         b->life = g_remote.life; b->life_max = g_remote.life_max; b->mis = g_remote.mis; b->mis_max = g_remote.mis_max;
         b->pb = g_remote.pb; b->pb_max = g_remote.pb_max; b->ae = g_remote.ae; b->ae_max = g_remote.ae_max;
     }
+    pi_focus();
     char st[96];
-    if (fresh && g_room_clash) snprintf(st, sizeof st, "Connected to %s - you are both hosts", g_remote.name);
-    else if (fresh) snprintf(st, sizeof st, "Connected to %s", g_remote.name);
-    else snprintf(st, sizeof st, "Waiting for %s:%u", inet_ntoa(g_peer.sin_addr), ntohs(g_peer.sin_port));
+    if (g_net == NET_HOST) {
+        int k = others();
+        if (k) snprintf(st, sizeof st, "Server open on UDP %d - %d of 4 players", g_port, k + 1);
+        else snprintf(st, sizeof st, "Server open on UDP %d - waiting for players", g_port);
+    } else if (g_net == NET_JOIN) {
+        if (g_peer_ok) snprintf(st, sizeof st, "In %s's server - %d of 4 players", g_mem[0].name[0] ? g_mem[0].name : g_join_text, others() + 1);
+        else snprintf(st, sizeof st, "Connecting to %s...", g_join_text);
+    } else snprintf(st, sizeof st, "%s", g_host ? "Server closed" : "Not connected");
     AcquireSRWLockExclusive(&g_ui);
+    g_lobby.net = g_net; g_lobby.peer_ok = g_peer_ok; g_lobby.connected = g_net != NET_OFF && g_peer_ok;
+    g_lobby.n = 0;
+    if (g_net != NET_OFF) { me_member(); for (int i = 0; i < MAXPL; i++) if (g_mem[i].used) {
+        LobbyRow* w = &g_lobby.row[g_lobby.n++]; w->id = i; w->slot = g_mem[i].slot; w->me = i == g_my_id; w->host = i == 0;
+        snprintf(w->name, sizeof w->name, "%s", g_mem[i].name[0] ? g_mem[i].name : "(joining)");
+        snprintf(w->addr, sizeof w->addr, "%s", g_net == NET_HOST && i ? ip_str(g_mem[i].addr.sin_addr.s_addr) : "");
+    } }
+    g_lobby.nkicked = g_nkicked; memcpy(g_lobby.kicked, g_kicked, sizeof g_kicked);
+    g_lobby.nbanned = g_nbanned; memcpy(g_lobby.banned, g_banned, sizeof g_banned);
     memcpy(g_cards, pl, sizeof pl); g_ncards = n; memcpy(g_status, st, sizeof st);
     /* only with the game's HUD: in play, not paused (pause menu, map, Samus menu), no cutscene, not down, not aiming */
     g_hud_hidden = !me->ingame || me->paused || g_local_cutscene || me->dead || me->aim_st == 2 || me->aim_st == 3;
@@ -2264,63 +2706,147 @@ static void ov_frame(const StatePkt* me) {
 }
 
 static int all_alnum(const char* s) { for (; *s; s++) if (!((*s >= '0' && *s <= '9') || (*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z'))) return 0; return 1; }
+static void mute_toggle(const char* name) {
+    int on = !is_muted(name); mute_set(name, on);
+    char m[64]; snprintf(m, sizeof m, on ? "%s muted: their chat is hidden" : "%s unmuted", name); A->notice(m, 3.f);
+}
+static void mute_row(const SwrUi* ui, const char* name) {   /* older builds: one button per row */
+    char id[40], lab[48]; snprintf(id, sizeof id, "##coop_mute_%s", name); snprintf(lab, sizeof lab, "Chat from %s", name);
+    if (ui->row_button(id, lab, is_muted(name) ? "UNMUTE" : "MUTE", 1)) mute_toggle(name);
+}
+static void pend_cmd(int cmd, int arg);
+/* one player in the lobby: the host gets KICK / BAN / MUTE on the others, a joiner MUTE */
+static void lobby_row(const SwrUi* ui, int pg, const LobbyRow* w, int host) {
+    char lab[48], id[32];
+    snprintf(lab, sizeof lab, "%s%s", w->name, w->me ? (w->host ? " (you, host)" : " (you)") : w->host ? " (host)" : "");
+    snprintf(id, sizeof id, "##coop_lobby%d", w->id);
+    if (w->me) { ui->row_text(lab, "Here"); return; }
+    int mu = is_muted(w->name);
+    if (pg) {
+        if (host) {
+            int b = ui->row_buttons(id, lab, (const char* const[]){ "KICK", "BAN", mu ? "UNMUTE" : "MUTE" }, 3, w->addr);
+            if (b == 0) pend_cmd(CMD_KICK, w->id); else if (b == 1) pend_cmd(CMD_BAN, w->id); else if (b == 2) mute_toggle(w->name);
+        } else if (ui->row_buttons(id, lab, (const char* const[]){ mu ? "UNMUTE" : "MUTE" }, 1, "") == 0) mute_toggle(w->name);
+        return;
+    }
+    if (host) {
+        char who[64], bid[40];
+        snprintf(who, sizeof who, "Kick %s (%s)", w->name, w->addr); snprintf(bid, sizeof bid, "%s_kick", id);
+        if (ui->row_button(bid, who, "KICK", 1)) pend_cmd(CMD_KICK, w->id);
+        snprintf(who, sizeof who, "Ban %s (%s)", w->name, w->addr); snprintf(bid, sizeof bid, "%s_ban", id);
+        if (ui->row_button(bid, who, "BAN", 1)) pend_cmd(CMD_BAN, w->id);
+    } else ui->row_text(lab, "Here");
+    mute_row(ui, w->name);
+}
+static void pend_cmd(int cmd, int arg) { AcquireSRWLockExclusive(&g_ui); g_pend.net_cmd = cmd; g_pend.net_arg = arg; ReleaseSRWLockExclusive(&g_ui); }
+/* the ONLINE tab. With plugin API 4 it is a sidebar of pages (Player, Connection with a connected dot, Room rules, Chat
+   and help); an older game draws the same rows as sections on one page. */
 static void coop_tab(const SwrUi* ui) {
     static char ed_name[17], ed_port[8], ed_peer[64]; static int init;
     char status[96];
-    AcquireSRWLockShared(&g_ui); memcpy(status, g_status, sizeof status); ReleaseSRWLockShared(&g_ui);
-    if (!init) { init = 1; snprintf(ed_name, sizeof ed_name, "%s", g_name); snprintf(ed_port, sizeof ed_port, "%d", g_port); snprintf(ed_peer, sizeof ed_peer, "%s", g_peer_text); }
+    static LobbyView L;
+    AcquireSRWLockShared(&g_ui); memcpy(status, g_status, sizeof status); memcpy(&L, &g_lobby, sizeof L); ReleaseSRWLockShared(&g_ui);
+    if (!init) { init = 1; snprintf(ed_name, sizeof ed_name, "%s", g_name); snprintf(ed_port, sizeof ed_port, "%d", g_port); snprintf(ed_peer, sizeof ed_peer, "%s", g_join_text); }
+    const int pg = SWR_HAS(ui, SwrUi, page);
 
-    ui->section("PLAYER");
-    if (ui->row_input("##coop_name", "Name", ed_name, sizeof ed_name, SWR_INPUT_ALNUM)) {
-        size_t l = strlen(ed_name);
-        if (l < 1 || l > 16 || !all_alnum(ed_name)) A->notice("A name is 1 to 16 letters and digits", 3.f);
-        else if (strcmp(ed_name, g_name)) { AcquireSRWLockExclusive(&g_ui); memcpy(g_pend.name, ed_name, sizeof ed_name); g_pend.name_set = 1; ReleaseSRWLockExclusive(&g_ui); }
-    }
-    ui->help_text("Letters and digits, 1 to 16 characters. Press Enter to use the new name.");
-    static const char* const COLS[] = { "Red (player 1)", "Blue (player 2)", "Yellow (player 3)", "Green (player 4)" };
-    int idx = (g_slot >= 1 && g_slot <= 4 ? g_slot : 1) - 1;
-    if (ui->row_choice("##coop_slot", "Colour", &idx, COLS, 4, 0)) { g_slot = idx + 1; ini_set_int("player", g_slot); }
-
-    ui->section("CONNECTION");
-    ui->row_text("Status", status[0] ? status : "Starting");
-    ui->row_input("##coop_port", "Your UDP port", ed_port, sizeof ed_port, SWR_INPUT_ALNUM);
-    ui->row_input("##coop_peer", "Other player (address:port)", ed_peer, sizeof ed_peer, SWR_INPUT_HOSTPORT);
-    if (ui->row_button("##coop_connect", "Use these settings", "CONNECT", 1)) {
-        int port = atoi(ed_port); const char* colon = strrchr(ed_peer, ':');
-        if (port < 1 || port > 65535 || !all_alnum(ed_port)) A->notice("Your port is a number from 1 to 65535", 3.f);
-        else if (!colon || colon == ed_peer || atoi(colon + 1) < 1 || atoi(colon + 1) > 65535) A->notice("Enter the other player as address:port", 3.f);
-        else { AcquireSRWLockExclusive(&g_ui); g_pend.port = port; snprintf(g_pend.peer, sizeof g_pend.peer, "%s", ed_peer); g_pend.net_set = 1; ReleaseSRWLockExclusive(&g_ui); }
-    }
-    ui->help_text("Each player makes their UDP port reachable from the internet (a port forward on the router, or a tunnel "
-                  "such as PortHole) and enters the other player's public address and port.");
-
-    static const char* const ROLES[] = { "Join", "Host" };
-    int role = g_host ? 1 : 0;
-    if (ui->row_choice("##coop_role", "Role", &role, ROLES, 2, 0)) {
-        g_host = role; ini_set_int("host", role);
-        if (role) { AcquireSRWLockExclusive(&g_ui); g_pend.room_dirty = 1; ReleaseSRWLockExclusive(&g_ui); }
-        A->notice(role ? "You are the host: you set the room rules" : "You joined: the host sets the room rules", 3.f);
+    if (!pg || ui->page("player", "Player", 0)) {
+        if (!pg) ui->section("PLAYER");
+        if (ui->row_input("##coop_name", "Name", ed_name, sizeof ed_name, SWR_INPUT_ALNUM)) {
+            size_t l = strlen(ed_name);
+            if (l < 1 || l > 16 || !all_alnum(ed_name)) A->notice("A name is 1 to 16 letters and digits", 3.f);
+            else if (strcmp(ed_name, g_name)) { AcquireSRWLockExclusive(&g_ui); memcpy(g_pend.name, ed_name, sizeof ed_name); g_pend.name_set = 1; ReleaseSRWLockExclusive(&g_ui); }
+        }
+        ui->help_text("Letters and digits, 1 to 16 characters. Press Enter to use the new name.");
+        static const char* const COLS[] = { "Red (player 1)", "Blue (player 2)", "Yellow (player 3)", "Green (player 4)" };
+        int idx = (g_slot >= 1 && g_slot <= 4 ? g_slot : 1) - 1;
+        if (ui->row_choice("##coop_slot", "Colour", &idx, COLS, 4, 0)) { g_slot = idx + 1; ini_set_int("player", g_slot); }
     }
 
-    ui->section("ROOM RULES");
-    static const char* const TAGS[4] = { 0, 0, "SOON", 0 };
-    if (g_host) {
-        for (int i = 0; i < 4; i++) {
-            int v = *rule_ptr(i); char id[24]; snprintf(id, sizeof id, "##coop_rule%d", i);
-            if (ui->row_bool(id, RULE_NAMES[i], &v, TAGS[i])) {
-                *rule_ptr(i) = v; ini_set_int(RULE_KEYS[i], v);
-                AcquireSRWLockExclusive(&g_ui); g_pend.room_dirty = 1; ReleaseSRWLockExclusive(&g_ui);
-                char m[80]; snprintf(m, sizeof m, "%s %s", RULE_NAMES[i], v ? "ON" : "OFF"); A->notice(m, 3.f);
+    u32 dot = L.connected ? ui->color(SWR_COL_GOOD) : ui->color(SWR_COL_TEXT_DIM);
+    if (!pg || ui->page("conn", "Connection", dot)) {
+        if (!pg) ui->section("CONNECTION");
+        int changed, role;
+        if (pg) { int seg = g_host ? 0 : 1; changed = ui->segmented("##coop_role", "Mode", &seg, (const char* const[]){ "HOST", "JOIN" }, 2); role = seg == 0; }
+        else { role = g_host ? 1 : 0; changed = ui->row_choice("##coop_role", "I want to", &role, (const char* const[]){ "Join a server", "Host a server" }, 2, 0); }
+        if (changed) {
+            g_host = role; ini_set_int("host", role);
+            AcquireSRWLockExclusive(&g_ui); g_pend.net_cmd = CMD_ROLE; g_pend.net_arg = role; if (role) g_pend.room_dirty = 1; ReleaseSRWLockExclusive(&g_ui);
+        }
+        if (pg) ui->row_status("Status", status[0] ? status : "Not connected", dot);
+        else ui->row_text(L.connected ? "Status (connected)" : "Status", status[0] ? status : "Not connected");
+        if (g_host) {
+            if (L.net == NET_HOST) {
+                if (ui->row_button("##coop_close", "Server", "CLOSE SERVER", 1)) pend_cmd(CMD_CLOSE, 0);
+                ui->help_text("Players join with your public address and this port. Closing the server sends everyone back to playing alone.");
+            } else {
+                ui->row_input("##coop_port", "Server port (UDP)", ed_port, sizeof ed_port, SWR_INPUT_NUMBER);
+                if (ui->row_button("##coop_open", "Server", "OPEN SERVER", 1)) {
+                    int port = atoi(ed_port);
+                    if (port < 1 || port > 65535 || strspn(ed_port, "0123456789") != strlen(ed_port)) A->notice("The port is a number from 1 to 65535", 3.f);
+                    else { AcquireSRWLockExclusive(&g_ui); g_pend.port = port; g_pend.net_cmd = CMD_OPEN; ReleaseSRWLockExclusive(&g_ui); }
+                }
+                ui->help_text("Make this UDP port reachable from the internet (a port forward on your router, or a tunnel such as "
+                              "PortHole), then open the server. Nothing goes online until you do.");
+            }
+            ui->section("LOBBY");
+            if (L.net != NET_HOST) { char me[48]; snprintf(me, sizeof me, "%s (you, host)", g_name); ui->row_text(me, "Server closed"); }
+            for (int i = 0; i < L.n; i++) lobby_row(ui, pg, &L.row[i], 1);
+            if (L.net == NET_HOST && L.n <= 1) ui->help_text("No players yet.");
+            ui->help_text("Kick: out of this server until you let them back or close it. Ban: never again from that address, "
+                          "kept until you unban it. Mute: their chat messages are hidden from you.");
+            if (L.nkicked || L.nbanned) ui->section("KICKED AND BANNED");
+            for (int i = 0; i < L.nkicked; i++) {
+                char id[24], who[64]; snprintf(id, sizeof id, "##coop_unkick%d", i);
+                if (pg) { snprintf(who, sizeof who, "%s (kicked)", L.kicked[i].name);
+                          if (ui->row_buttons(id, who, (const char* const[]){ "LET BACK" }, 1, ip_str(L.kicked[i].ip)) == 0) pend_cmd(CMD_UNKICK, i); }
+                else { snprintf(who, sizeof who, "Kicked: %s (%s)", L.kicked[i].name, ip_str(L.kicked[i].ip));
+                       if (ui->row_button(id, who, "LET BACK", 1)) pend_cmd(CMD_UNKICK, i); }
+            }
+            for (int i = 0; i < L.nbanned; i++) {
+                char id[24], who[64]; snprintf(id, sizeof id, "##coop_unban%d", i);
+                if (pg) { snprintf(who, sizeof who, "%s (banned)", L.banned[i].name);
+                          if (ui->row_buttons(id, who, (const char* const[]){ "UNBAN" }, 1, ip_str(L.banned[i].ip)) == 0) pend_cmd(CMD_UNBAN, i); }
+                else { snprintf(who, sizeof who, "Banned: %s (%s)", L.banned[i].name, ip_str(L.banned[i].ip));
+                       if (ui->row_button(id, who, "UNBAN", 1)) pend_cmd(CMD_UNBAN, i); }
+            }
+        } else {
+            if (L.net == NET_JOIN) {
+                if (ui->row_button("##coop_disc", "Server", "DISCONNECT", 1)) pend_cmd(CMD_DISCONNECT, 0);
+                ui->section("LOBBY");
+                for (int i = 0; i < L.n; i++) lobby_row(ui, pg, &L.row[i], 0);
+                if (!L.connected) ui->help_text("The players show here once you are in.");
+                ui->help_text("Mute: their chat messages are hidden from you.");
+            } else {
+                ui->row_input("##coop_peer", "Server (address:port)", ed_peer, sizeof ed_peer, SWR_INPUT_HOSTPORT);
+                if (ui->row_button("##coop_connect", "Server", "CONNECT", 1)) {
+                    const char* colon = strrchr(ed_peer, ':');
+                    if (!colon || colon == ed_peer || atoi(colon + 1) < 1 || atoi(colon + 1) > 65535) A->notice("Enter the server as address:port", 3.f);
+                    else { AcquireSRWLockExclusive(&g_ui); snprintf(g_pend.peer, sizeof g_pend.peer, "%s", ed_peer); g_pend.net_cmd = CMD_CONNECT; ReleaseSRWLockExclusive(&g_ui); }
+                }
+                ui->help_text("The host gives you their public address and port. You need no port forward to join.");
             }
         }
+    }
+
+    if (!pg || ui->page("rules", "Room rules", 0)) {
+        if (!pg) ui->section("ROOM RULES");
+        static const char* const TAGS[4] = { 0, 0, "SOON", 0 };
         static const char* const DM_LABELS[3] = { "Each on their own", "Shared death", "Hardcore" };
-        int dm = g_dm;
-        if (ui->row_choice("##coop_death", "On death", &dm, DM_LABELS, 3, 0)) {
-            g_dm = dm; ini_set_int("death_mode", dm);
-            AcquireSRWLockExclusive(&g_ui); g_pend.room_dirty = 1; ReleaseSRWLockExclusive(&g_ui);
-            char m[80]; snprintf(m, sizeof m, "On death: %s", DEATH_MODES[dm]); A->notice(m, 3.f);
-        }
-        {
+        if (g_host) {
+            for (int i = 0; i < 4; i++) {
+                int v = *rule_ptr(i); char id[24]; snprintf(id, sizeof id, "##coop_rule%d", i);
+                if (ui->row_bool(id, RULE_NAMES[i], &v, TAGS[i])) {
+                    *rule_ptr(i) = v; ini_set_int(RULE_KEYS[i], v);
+                    AcquireSRWLockExclusive(&g_ui); g_pend.room_dirty = 1; ReleaseSRWLockExclusive(&g_ui);
+                    char m[80]; snprintf(m, sizeof m, "%s %s", RULE_NAMES[i], v ? "ON" : "OFF"); A->notice(m, 3.f);
+                }
+            }
+            int dm = g_dm;
+            if (ui->row_choice("##coop_death", "On death", &dm, DM_LABELS, 3, 0)) {
+                g_dm = dm; ini_set_int("death_mode", dm);
+                AcquireSRWLockExclusive(&g_ui); g_pend.room_dirty = 1; ReleaseSRWLockExclusive(&g_ui);
+                char m[80]; snprintf(m, sizeof m, "On death: %s", DEATH_MODES[dm]); A->notice(m, 3.f);
+            }
             int tp = g_tp;
             if (ui->row_bool("##coop_tp", "Teleport to a player", &tp, 0)) {
                 g_tp = tp; ini_set_int("teleport", tp);
@@ -2330,25 +2856,40 @@ static void coop_tab(const SwrUi* ui) {
             if (!g_tp) ui->warn_text("Teleport is off: a player left behind a path someone else closed (a door, a collapsed "
                                      "passage, a one-way drop) can get stuck. Only turn it off if you all walk together.");
             else ui->help_text("Teleport: on the map, A on another player's marker puts you next to them, once a minute.");
+            ui->help_text("Shared death: when one player goes down, everyone does, and each goes back to their own checkpoint. "
+                          "Hardcore: when one goes down, everyone does and the run starts over from a fresh save (the fresh "
+                          "save comes with the shared session save; until then Hardcore plays as Shared death).");
+            ui->help_text("You are the host: changes apply at once, for every player.");
+        } else {
+            for (int i = 0; i < 4; i++) ui->row_text(RULE_NAMES[i], g_room_have ? (*rule_ptr(i) ? "On" : "Off") : "-");
+            ui->row_text("On death", g_room_have ? DM_LABELS[g_dm] : "-");
+            ui->row_text("Teleport to a player", g_room_have ? (g_tp ? "On" : "Off") : "-");
+            if (g_room_have && !g_tp) ui->warn_text("Teleport is off: stay with the others, or a path closed behind someone can leave you stuck.");
+            char h[96];
+            if (g_room_have) snprintf(h, sizeof h, "Set by the host, %s.", g_room_host);
+            else snprintf(h, sizeof h, "The host sets these. No host yet.");
+            ui->help_text(h);
         }
-        ui->help_text("Shared death: when one player goes down, everyone does, and each goes back to their own checkpoint. "
-                      "Hardcowhen one goes down, everyone does and the run starts over from a fresh save (the fresh "
-                      "save comes with the shared session save; until then Hardcore plays as Shared death).");
-        ui->help_text("You are the host: changes apply at once, for every player.");
-    } else {
-        for (int i = 0; i < 4; i++) ui->row_text(RULE_NAMES[i], g_room_have ? (*rule_ptr(i) ? "On" : "Off") : "-");
-        { static const char* const DM_LABELS[3] = { "Each on their own", "Shared death", "Hardcore" }; ui->row_text("On death", g_room_have ? DM_LABELS[g_dm] : "-"); }
-        ui->row_text("Teleport to a player", g_room_have ? (g_tp ? "On" : "Off") : "-");
-        if (g_room_have && !g_tp) ui->warn_text("Teleport is off: stay with the others, or a path closed behind someone can leave you stuck.");
-        char h[96];
-        if (g_room_have) snprintf(h, sizeof h, "Set by the host, %s.", g_room_host);
-        else snprintf(h, sizeof h, "The host sets these. No host yet.");
-        ui->help_text(h);
+        ui->help_text("Friendly fire: your shots hurt the other players; without knock-outs a hit never takes them below 1 energy. "
+                      "Shared items: an item one player picks up is theirs too for the others. Shared bosses: not built yet.");
     }
-    ui->help_text("Friendly fiyour shots hurt the other players; without knock-outs a hit never takes them below 1 energy. "
-                  "Shared items: an item one player picks up is theirs too for the others. Shared bosses: not built yet.");
-    ui->section("CHAT");
-    ui->help_text("Press T in game to chat, Enter to send, Esc to cancel.");
+
+    if (!pg || ui->page("help", "Chat and help", 0)) {
+        ui->section("CHAT");
+        ui->help_text("Press T in game to chat, Enter to send, Esc to cancel.");
+        if (SWR_HAS(A, SwrPluginApi, bug_report)) {   /* plugin API 3 */
+            ui->section("HELP");
+            if (ui->row_button("##coop_bug", "Found a bug?", "REPORT", 1)) {
+                const char* zip = A->bug_report(0);
+                if (zip) { A->notice("Logs packed: drag the zip into the issue page that just opened", 5.f); logf_("bug report: %s", zip); }
+                else A->notice("Could not pack the logs", 3.f);
+            }
+            ui->help_text(g_debug ? "Debug mode is on: the logs hold everything. Packs them and opens a new issue on GitHub."
+                                  : "Packs the logs and opens a new issue on GitHub. For more detail, turn on Debug mode "
+                                    "(Mods > Online Co-op > Options) and play until it happens again.");
+            if (ui->row_button("##coop_site", "Project page", "OPEN", 1)) A->open_url("https://github.com/anarqz/metroid-coop");
+        }
+    }
 }
 
 static void badge(const SwrUi* ui, float* x, float y, const char* text, u32 bg, float fs) {
@@ -2437,10 +2978,131 @@ static void coop_hud(const SwrUi* ui) {
 static void coop_impl_unload(void) {
     logf_("module unloading");
     if (g_chat_open) chat_close();
+    session_save();
     if (g_sock != INVALID_SOCKET) closesocket(g_sock);
     g_sock = INVALID_SOCKET;
     if (g_log) fclose(g_log);
     g_log = 0;
+}
+
+/* one other player (g_pi), each frame in game: their puppets (Samus and Morph Ball) placed, animated and shooting, their
+   death replayed, their minimap marker; removed when they leave */
+/* a checkpoint reload (a death, a load in place) frees every entity, ours too, without leaving the game mode: what we
+   keep of the current other player is checked against the game's own lookup by name, and forgotten (never deleted
+   again: deleting a freed entity crashed in its components' teardown) when the game no longer has it */
+static void pup_check(CPU* c, Scratch* s, u64 G) {
+    char nz[24], np[24]; snprintf(nz, sizeof nz, "CoopDeadZero%d", g_pi); snprintf(np, sizeof np, "CoopDeadParts%d", g_pi);
+    struct { u64* e; const char* nm; const char* what; } k[4] = {
+        { &g_puppet, PUPPET_NAME, "puppet" }, { &g_ball, BALL_NAME, "ball" }, { &g_dz, nz, "death prop" }, { &g_ds, np, "death prop" } };
+    for (int i = 0; i < 4; i++) if (*k[i].e && find_entity(c, s, G, k[i].nm) != *k[i].e) {
+        logf_("puppet: player %d's %s is gone (reload) -> forgotten", g_pi, k[i].what);
+        *k[i].e = 0;
+        if (i < 2) { g_spawn_tries = 0; g_pup_form = -1; }
+    }
+}
+static void peer_frame(CPU* c, Scratch* s, u64 G) {
+    static int remote_in_[MAXPL], hidden_[MAXPL], swapped_[MAXPL], flashed_[MAXPL], stale_[MAXPL], cut_hidden_[MAXPL];
+    static DWORD dead_since_[MAXPL];
+#define remote_in  (remote_in_[g_pi])
+#define hidden     (hidden_[g_pi])
+#define swapped    (swapped_[g_pi])
+#define flashed    (flashed_[g_pi])
+#define stale      (stale_[g_pi])
+#define cut_hidden (cut_hidden_[g_pi])
+#define dead_since (dead_since_[g_pi])
+    if ((g_puppet || g_ball || g_dz || g_ds) && (g_frame % 5 == (u32)g_pi || !g_have_remote || g_pi == g_my_id)) pup_check(c, s, G);
+    if (!g_puppet) g_pup_laser = 0;
+    if (!g_have_remote || g_pi == g_my_id) {   /* not in the session (left, kicked, or my own id): their things go */
+        if (g_puppet || g_ball) { puppet_delete(c, s, g_puppet); puppet_delete(c, s, g_ball); logf_("puppet: player %d left, puppets removed", g_pi); }
+        if (g_dz || g_ds) death_props_off(c, s);
+        if (g_mk_on) mk_delete(c, s, G);
+        g_puppet = 0; g_ball = 0; g_spawn_tries = 0; g_misn = 0; g_shotn = 0;
+        remote_in = 0; hidden = 0; swapped = 0; flashed = 0; stale = 0; cut_hidden = 0; dead_since = 0;
+        return;
+    }
+    do {
+    {   /* the other player died or is loading: drop the puppets (they carry its death effects), make new ones later */
+        if (g_have_remote && remote_in && !g_remote.ingame && g_puppet) {
+            pup_check(c, s, G);
+            puppet_delete(c, s, g_puppet); puppet_delete(c, s, g_ball);
+            g_puppet = 0; g_ball = 0; g_spawn_tries = 0;
+            logf_("puppet: peer left gameplay, puppets removed");
+        }
+        if (g_have_remote) remote_in = g_remote.ingame;
+        /* the other player died: its puppet plays the death (mirrored), then is hidden when the game over screen
+           comes; if it comes back without a load (energy restored), make fresh puppets */
+        {   /* DEBUG: coop_test.txt "glow" / "swap" / "off" replays a death step on the puppet */
+            static DWORD tk; if (g_puppet && GetTickCount() - tk > 500) { tk = GetTickCount();
+                FILE* tf = fopen("coop_test.txt", "rb"); if (tf) { char cmd[16] = {0}; fread(cmd, 1, 15, tf); fclose(tf); remove("coop_test.txt");
+                    if (!strncmp(cmd, "glow", 4)) timeline_play(c, s, g_puppet, CRC_DEATH_SHORT);
+                    else if (!strncmp(cmd, "swap", 4)) { g_death_only = atoi(cmd + 4); death_swap(c, s, G, g_puppet); g_death_only = 0; }
+                    else if (!strncmp(cmd, "off", 3)) { death_props_off(c, s); u64 h[2] = { g_puppet, 1 }; gcall(c, s, 0x82384FCull, h, 2, 0, 0, 0); }
+                    logf_("test: %s", cmd); } } }
+        if (g_have_remote && g_remote.ingame && g_remote.dead && g_puppet) {
+            u64 P = g_remote.form && g_ball ? g_ball : g_puppet;
+            if (!dead_since) { dead_since = GetTickCount(); swapped = 0; timeline_play(c, s, P, CRC_DEATH_SHORT); logf_("puppet: peer died"); }
+            DWORD t = GetTickCount() - dead_since;
+            if (!swapped && t > 2200) { swapped = 1; death_swap(c, s, G, P); }
+            if (!hidden) death_float(c, s, P, t, swapped);
+            if (t < 2200) flashed = 0;
+            if (swapped && flashed == 0 && t > 4300) { flashed = 1; screen_fade(c, s, 1); }          /* white */
+            if (flashed == 1 && t > 4900) { flashed = 2; death_props_off(c, s); screen_fade(c, s, 0); }   /* gone, back */
+            if (!hidden && t > 5500) {
+                death_props_off(c, s);
+                u64 a1[2] = { g_puppet, 0 }, a2[2] = { g_ball, 0 };
+                gcall(c, s, FN_ENABLE, a1, 2, 0, 0, 0); if (g_ball) gcall(c, s, FN_ENABLE, a2, 2, 0, 0, 0);
+                hidden = 1; logf_("puppet: hidden (peer at game over)");
+            }
+        } else if (dead_since) {
+            if (swapped && !hidden) death_props_off(c, s);
+            dead_since = 0;
+            if (hidden && g_puppet) pup_check(c, s, G);
+            if (hidden && g_puppet && g_remote.ingame) {
+                /* fresh puppets (a reused one keeps the death glow and its camera shake); the spawn waits until the old
+                   ones have really left the entity list (reusing a half-deleted one crashed) */
+                puppet_delete(c, s, g_puppet); puppet_delete(c, s, g_ball); g_puppet = 0; g_ball = 0; g_spawn_tries = 0;
+                g_wait_gone = 1;
+                logf_("puppet: peer is back, new puppets");
+            }
+            hidden = 0;
+        }
+        if (hidden) return;
+    }                   /* menus, loads: entities are gone or not ours */
+    if (g_puppet && rd64(G + 0x608) != g_puppet_scn) { g_puppet = 0; g_ball = 0; }   /* new scenario: the old puppet went with it */
+    int fresh = g_have_remote && g_remote.ingame && GetTickCount() - g_remote_tick < 3000;
+    {   /* the peer stopped sending (crash, quit): its puppet goes away after 4 s and comes back with the first packet */
+        int quiet = g_puppet && g_have_remote && GetTickCount() - g_remote_tick > 4000;
+        if (quiet != stale && g_puppet) {
+            stale = quiet;
+            u64 a1[2] = { g_puppet, (u64)!quiet }; gcall(c, s, FN_ENABLE, a1, 2, 0, 0, 0);
+            if (quiet && g_ball) { u64 a2[2] = { g_ball, 0 }; gcall(c, s, FN_ENABLE, a2, 2, 0, 0, 0); }
+            logf_("puppet: peer %s", quiet ? "silent -> hidden" : "back -> shown");
+        }
+        if (stale) return;
+    }
+    {   /* my cutscene: the other player is not in it (hidden while it plays, shown again after) */
+        int want = g_local_cutscene && g_puppet;
+        if (want != cut_hidden) {
+            cut_hidden = want;
+            u64 es[2] = { g_puppet, g_ball };
+            for (int i = 0; i < 2; i++) if (es[i]) { u64 h[2] = { es[i], (u64)!want }; gcall(c, s, 0x82384FCull, h, 2, 0, 0, 0); }
+            logf_("puppet: %s (my cutscene)", want ? "hidden" : "shown again");
+        }
+    }
+    if (!g_puppet && fresh && g_spawn_tries < 5 && g_frame % 60 == 0) { g_spawn_tries++; puppet_spawn(c, s, G); }
+    if (g_frame % 60 == 1 && g_have_remote) mk_name(c, s);
+    if (g_frame % 6 == 0) mk_frame(c, s, G, g_puppet && fresh && !g_remote.dead);
+    if (g_puppet && fresh) { ball_frame(c, s, G); hurt_apply(c, s, g_remote.form && g_ball ? g_ball : g_puppet, g_remote.hurt ? g_remote.hurt : g_remote.paused ? 2 : 0); }
+    if (g_puppet && fresh && !g_remote.form) { if (!g_remote.dead) puppet_place(c, s); anim_apply(c, s, g_puppet, &g_remote); aim_apply(g_puppet, &g_remote); laser_apply(c, s, g_puppet, &g_remote); shots_apply(c, s, g_puppet); missiles_apply(c, s, g_puppet); }
+    else { g_shotn = 0; g_misn = 0; }
+    } while (0);
+#undef remote_in
+#undef hidden
+#undef swapped
+#undef flashed
+#undef stale
+#undef cut_hidden
+#undef dead_since
 }
 
 void coop_frame_impl(CPU* c) {
@@ -2503,6 +3165,7 @@ void coop_frame_impl(CPU* c) {
         }
         { u64 lf = rd64(ent + 0x1B8); p.dead = lf && (rdf(lf + 0x54) <= 0.f || rd32(lf + 0x70) == 2); }
         death_rule_frame(c, &s, ent, p.ingame, p.dead);
+        pi_focus();
         {   /* stuck black screen (the other player's puppet set off half of a scripted transition, e.g. an E.M.M.I. zone
                entry: faded out, never faded in): faded out for 5 s with no load, pause, cutscene or death -> fade in */
             static DWORD since; static u32 tk;
@@ -2535,7 +3198,8 @@ void coop_frame_impl(CPU* c) {
         }
         if (p.form) { u64 N = ball_node(c, &s, ent), x = N ? rd64(N + 0x28) : 0; if (x) memcpy(p.roll, M + x + 0x18, 64); }
     }
-    sendto(g_sock, (const char*)&p, sizeof p, 0, (struct sockaddr*)&g_peer, sizeof g_peer);
+    net_tick();
+    net_send((const char*)&p, sizeof p);
     net_poll();
     ov_frame(&p);
 
@@ -2554,96 +3218,26 @@ void coop_frame_impl(CPU* c) {
               (unsigned long long)g_puppet, rdf(g_puppet + E_POS_X), rdf(g_puppet + E_POS_Y), rdf(g_puppet + E_POS_Z),
               rd32(g_puppet + 0x378), *(u8*)(M + g_puppet + 0x3A4), rd32(g_puppet + 0xB0), *(u8*)(M + g_puppet + 0x1B4),
               ent ? rd32(ent + 0x378) : 0, ent ? *(u8*)(M + ent + 0x3A4) : 0, ent ? rd32(ent + 0xB0) : 0, ent ? *(u8*)(M + ent + 0x1B4) : 0);
+    pi_focus();
     ff_frame();
     if (p.ingame) missiles_ff_frame(c, &s, G); else g_ntrk = 0;
+    pi_focus();
     pickups_frame(c, &s, G, p.ingame);
-    enemies_frame(c, &s, G, ent, p.ingame);
+    pi_focus(); enemies_frame(c, &s, G, ent, p.ingame);
     trig_frame(c, &s, G, p.ingame);   /* before doors_frame: it empties the event queue */
+    pi_focus();
     doors_frame(c, &s, G, p.ingame);
-    if (!g_puppet) g_pup_laser = 0;
-    if (!p.ingame) { g_puppet = 0; g_ball = 0; g_dz = 0; g_ds = 0; g_spawn_tries = 0; g_reloaded = 1; return; }
-    {   /* the other player died or is loading: drop the puppets (they carry its death effects), make new ones later */
-        static int remote_in;
-        if (g_have_remote && remote_in && !g_remote.ingame && g_puppet) {
-            puppet_delete(c, &s, g_puppet); puppet_delete(c, &s, g_ball);
-            g_puppet = 0; g_ball = 0; g_spawn_tries = 0;
-            logf_("puppet: peer left gameplay, puppets removed");
-        }
-        if (g_have_remote) remote_in = g_remote.ingame;
-        /* the other player died: its puppet plays the death (mirrored), then is hidden when the game over screen
-           comes; if it comes back without a load (energy restored), make fresh puppets */
-        {   /* DEBUG: coop_test.txt "glow" / "swap" / "off" replays a death step on the puppet */
-            static DWORD tk; if (g_puppet && GetTickCount() - tk > 500) { tk = GetTickCount();
-                FILE* tf = fopen("coop_test.txt", "rb"); if (tf) { char cmd[16] = {0}; fread(cmd, 1, 15, tf); fclose(tf); remove("coop_test.txt");
-                    if (!strncmp(cmd, "glow", 4)) timeline_play(c, &s, g_puppet, CRC_DEATH_SHORT);
-                    else if (!strncmp(cmd, "swap", 4)) { g_death_only = atoi(cmd + 4); death_swap(c, &s, G, g_puppet); g_death_only = 0; }
-                    else if (!strncmp(cmd, "off", 3)) { death_props_off(c, &s); u64 h[2] = { g_puppet, 1 }; gcall(c, &s, 0x82384FCull, h, 2, 0, 0, 0); }
-                    logf_("test: %s", cmd); } } }
-        static DWORD dead_since; static int hidden, swapped;
-        if (g_have_remote && g_remote.ingame && g_remote.dead && g_puppet) {
-            u64 P = g_remote.form && g_ball ? g_ball : g_puppet;
-            if (!dead_since) { dead_since = GetTickCount(); swapped = 0; timeline_play(c, &s, P, CRC_DEATH_SHORT); logf_("puppet: peer died"); }
-            DWORD t = GetTickCount() - dead_since;
-            if (!swapped && t > 2200) { swapped = 1; death_swap(c, &s, G, P); }
-            if (!hidden) death_float(c, &s, P, t, swapped);
-            static int flashed;
-            if (t < 2200) flashed = 0;
-            if (swapped && flashed == 0 && t > 4300) { flashed = 1; screen_fade(c, &s, 1); }          /* white */
-            if (flashed == 1 && t > 4900) { flashed = 2; death_props_off(c, &s); screen_fade(c, &s, 0); }   /* gone, back */
-            if (!hidden && t > 5500) {
-                death_props_off(c, &s);
-                u64 a1[2] = { g_puppet, 0 }, a2[2] = { g_ball, 0 };
-                gcall(c, &s, FN_ENABLE, a1, 2, 0, 0, 0); if (g_ball) gcall(c, &s, FN_ENABLE, a2, 2, 0, 0, 0);
-                hidden = 1; logf_("puppet: hidden (peer at game over)");
-            }
-        } else if (dead_since) {
-            if (swapped && !hidden) death_props_off(c, &s);
-            dead_since = 0;
-            if (hidden && g_puppet && g_remote.ingame) {
-                /* fresh puppets (a reused one keeps the death glow and its camera shake); the spawn waits until the old
-                   ones have really left the entity list (reusing a half-deleted one crashed) */
-                puppet_delete(c, &s, g_puppet); puppet_delete(c, &s, g_ball); g_puppet = 0; g_ball = 0; g_spawn_tries = 0;
-                g_wait_gone = 1;
-                logf_("puppet: peer is back, new puppets");
-            }
-            hidden = 0;
-        }
-        if (hidden) return;
-    }                   /* menus, loads: entities are gone or not ours */
-    if (g_puppet && rd64(G + 0x608) != g_puppet_scn) { g_puppet = 0; g_ball = 0; }   /* new scenario: the old puppet went with it */
-    int fresh = g_have_remote && g_remote.ingame && GetTickCount() - g_remote_tick < 3000;
-    {   /* the peer stopped sending (crash, quit): its puppet goes away after 4 s and comes back with the first packet */
-        static int stale;
-        int quiet = g_puppet && g_have_remote && GetTickCount() - g_remote_tick > 4000;
-        if (quiet != stale && g_puppet) {
-            stale = quiet;
-            u64 a1[2] = { g_puppet, (u64)!quiet }; gcall(c, &s, FN_ENABLE, a1, 2, 0, 0, 0);
-            if (quiet && g_ball) { u64 a2[2] = { g_ball, 0 }; gcall(c, &s, FN_ENABLE, a2, 2, 0, 0, 0); }
-            logf_("puppet: peer %s", quiet ? "silent -> hidden" : "back -> shown");
-        }
-        if (stale) return;
+    if (!p.ingame) {
+        for (g_pi = 0; g_pi < MAXPL; g_pi++) { g_puppet = 0; g_ball = 0; g_dz = 0; g_ds = 0; g_spawn_tries = 0; g_reloaded = 1; g_pup_laser = 0; }
+        pi_focus(); return;
     }
-    {   /* my cutscene: the other player is not in it (hidden while it plays, shown again after) */
-        static int cut_hidden;
-        int want = g_local_cutscene && g_puppet;
-        if (want != cut_hidden) {
-            cut_hidden = want;
-            u64 es[2] = { g_puppet, g_ball };
-            for (int i = 0; i < 2; i++) if (es[i]) { u64 h[2] = { es[i], (u64)!want }; gcall(c, &s, 0x82384FCull, h, 2, 0, 0, 0); }
-            logf_("puppet: %s (my cutscene)", want ? "hidden" : "shown again");
-        }
-    }
-    if (!g_puppet && fresh && g_spawn_tries < 5 && g_frame % 60 == 0) { g_spawn_tries++; puppet_spawn(c, &s, G); }
     if (g_slot != 1 && g_local_ent) {   /* my own laser in my colour (player 1 keeps the game's red) */
         u64 aim = rd64(g_local_ent + 0x2B0);
         if (aim >= 0x8000000ull && aim < 0x200000000ull && *(u8*)(M + aim + 0x528)) laser_tint(c, &s, aim, slot_rgb(g_slot));
     }
-    if (g_frame % 60 == 1 && g_have_remote) mk_name(c, &s);
     if (g_frame % 60 == 2) coop_icon_keys(c, &s);
-    if (g_frame % 6 == 0) mk_frame(c, &s, G, g_puppet && fresh && !g_remote.dead);
-    if (g_puppet && fresh) { ball_frame(c, &s, G); hurt_apply(c, &s, g_remote.form && g_ball ? g_ball : g_puppet, g_remote.hurt ? g_remote.hurt : g_remote.paused ? 2 : 0); }
-    if (g_puppet && fresh && !g_remote.form) { if (!g_remote.dead) puppet_place(c, &s); anim_apply(c, &s, g_puppet, &g_remote); aim_apply(g_puppet, &g_remote); laser_apply(c, &s, g_puppet, &g_remote); shots_apply(c, &s, g_puppet); missiles_apply(c, &s, g_puppet); }
-    else { g_shotn = 0; g_misn = 0; }
+    for (g_pi = 0; g_pi < MAXPL; g_pi++) peer_frame(c, &s, G);
+    pi_focus();
     if (g_frame % 15 == 0 && g_puppet && g_aimtrace && rd64(g_puppet + 0x2B0)) {
         u64 pa = rd64(g_puppet + 0x2B0), pc = rd64(pa + 0x50), pan = rd64(g_puppet + 0x220);
         logf_("aimtrace pup: a340 %.2f a2b8 %.2f cur id %u n %u animst %u | remote ang %.2f st %u animst %u laser %d",
@@ -2712,6 +3306,8 @@ __declspec(dllexport) const CoopImpl* coop_impl_get(const SwrPluginApi* api) {
     g_debug = !strcmp(api->setting_get("debug", "0"), "1");
     logf_("dread_coop loaded (plugin API %u, runtime %s, debug mode %s)", api->version, api->runtime_version, g_debug ? "on" : "off");
     read_ini();
-    net_open();
+    bans_load();
+    mutes_load();
+    session_load();   /* a module reload in the same run keeps the session; a new run starts offline */
     return &g_impl;
 }

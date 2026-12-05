@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.0-rc.2
+- Up to 4 players on screen: every other player has their own Samus and Morph Ball, HUD card and minimap marker.
+  Teleport goes to the player whose marker you pick.
+- The ONLINE tab has pages: Player (name, colour), Connection and Room rules.
+  - Host: open or close a server. Nothing goes online until you do.
+  - Join: type the server's address:port and connect.
+  - Lobby: everyone in the session. The host can kick or ban a player (and let them back or unban later); anyone
+    can mute a player's chat.
+- Friendly fire: a shot or missile stops on the first player it reaches. With friendly fire off, shots pass through
+  players as before.
+- Enemies go after the nearest player.
+- Fixed: a crash after a shared death with 3 or more players.
+- Fixed: wrong text in some room rule labels and notices.
 ## 0.2.0-rc.1
 - Online co-op for up to 4 players. Each player has a colour: red, blue, yellow or green.
 - You see the other players as Samus, animated as they play: beams, missiles, free aim and the laser sight, Morph Ball.

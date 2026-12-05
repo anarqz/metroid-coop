@@ -14,12 +14,13 @@ its plugin API.
   the door until it ends.
 
 ## Requirements
-- Metroid Dread v2.1.0 running on the recompilation build with the plugin API.
+- Metroid Dread v2.1.0 running on the recompilation build with the plugin API, on Windows or Linux (Steam Deck
+  included). One zip serves both: each system loads only its own files.
 
 ## Install
 1. Download `MetroidCoop-<version>.zip` from [Releases](../../releases).
 2. Extract it into `<game>_data/mods/coop/`.
-3. Start the game and enable the mod in the MODS tab.
+3. Start the game and enable the mod in the MODS tab. The game code is rebuilt once with the mod's hook points.
 
 Later updates install from the MODS tab. Under Options, **Updates** picks the channel: Alpha (release candidates
 included) or Stable (final releases only).
@@ -35,14 +36,25 @@ Turn on **Debug mode** (MODS tab > Online Co-op > Options), play until the probl
 ## Build
 The `mod/` folder holds the source:
 - `mod.json`: the manifest and hook points.
-- `coop_plugin.c`: the plugin, built as `plugin/coop.dll`.
-- `dread_coop.c`: the co-op module, built as `impl/dread_coop_impl.dll` and reloaded while the game runs.
+- `coop_plugin.c`: the plugin, built as `plugin/coop.dll` (Windows) or `plugin/coop.so` (Linux).
+- `dread_coop.c`: the co-op module, built as `impl/dread_coop_impl.dll` or `impl/dread_coop_impl.so` and reloaded
+  while the game runs.
+- `plat.h`: the few system calls the mod makes, for Windows and Linux.
 
-Build both with the clang that ships with the recompilation, using its `runtime` folder as an include path:
+Both builds use the recompilation's `runtime` folder as an include path.
+
+Windows, with the clang that ships with the recompilation:
 
 ```
 clang -shared -O2 -I <recompiler>/runtime -I mod mod/dread_coop.c -o dread_coop_impl.dll -lws2_32
 clang -shared -O2 -I <recompiler>/runtime -I mod mod/coop_plugin.c -o coop.dll
+```
+
+Linux, with gcc. Build on a system whose glibc is no newer than the players' (Ubuntu 24.04 works for the Steam Deck):
+
+```
+gcc -shared -fPIC -O2 -fvisibility=hidden -pthread -I <recompiler>/runtime -I mod mod/dread_coop.c -o dread_coop_impl.so -lm
+gcc -shared -fPIC -O2 -fvisibility=hidden -pthread -I <recompiler>/runtime -I mod mod/coop_plugin.c -o coop.so -ldl
 ```
 
 ## License

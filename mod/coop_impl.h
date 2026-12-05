@@ -7,8 +7,9 @@
 #include "cpu.h"
 #include "plugin/swr_plugin.h"
 
-#define COOP_IMPL_VERSION 5
+#define COOP_IMPL_VERSION 7
 
+enum { GATE_PLAY = 0 /* main menu PLAY: opens SAMUS FILES */, GATE_SLOT = 1 /* a SAMUS FILES slot pressed */ };
 typedef struct CoopImpl {
     uint32_t size, version;
     void (*unload)(void);                 /* before the module is replaced (hot reload) or the game closes */
@@ -36,7 +37,12 @@ typedef struct CoopImpl {
     void (*tab)(const SwrUi* ui);         /* the ONLINE tab (render thread) */
     void (*hud)(const SwrUi* ui);         /* over the game (render thread) */
     int (*key)(int key);                  /* a key while the menu is closed (window thread): 1 = taken */
+    /* (version 6) menu gates (guest main thread), which = GATE_*: 1 = the function returns at once (the press is ignored) */
+    uint64_t (*gate)(uint64_t cpu, int which);
+    /* (version 7) life ProcessDamage(life, CDamageInfo*) on entry, which = DMG_*: the module may change the damage */
+    void (*damage)(uint64_t cpu, int which);
 } CoopImpl;
+enum { DMG_ENEMY = 0 /* CEnemyLife F_916017C */, DMG_PLAYER = 1 /* CPlayerLife F_916AF30, not a puppet's */ };
 
 /* the module's one export */
 typedef const CoopImpl* (*CoopImplGet)(const SwrPluginApi* api);

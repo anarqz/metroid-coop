@@ -1,0 +1,43 @@
+{
+  "title": "Online Co-op",
+  "version": "0.2.0-rc.1",
+  "description": "Play Metroid Dread together online, up to 4 players.",
+  "author": "Alexandre",
+  "license": "GPL-3.0-or-later",
+  "repo": "anarqz/metroid-coop",
+  "asset": "MetroidCoop-{version}.zip",
+  "changelog": "mod/CHANGELOG.md",
+  "keep": ["settings.ini", "*.log", "seen_this_run.txt"],
+  "logs": ["metroidcoop*.log"],
+  "options": [
+    {"key": "update_channel", "type": "choice", "label": "Updates", "choices": ["Alpha", "Stable"], "default": "Alpha", "help": "Alpha: release candidates (-rc) count as updates too. Stable: only final releases. Until v1.0.0 every release is a release candidate."},
+    {"key": "debug", "type": "bool", "label": "Debug mode", "help": "Logs everything the co-op does to metroidcoop.log (bigger logs; for bug reports). Applies at the next start.", "default": "0"}
+  ],
+  "hooks": [
+    {"name": "frame",         "kind": "label", "at": "0x8006A60", "note": "empty function called once per logic frame, after CGame::Update"},
+    {"name": "shot",          "kind": "label", "at": "0x88588E8", "note": "beam shot creation (gun, SFireInfo*, origin*, dir*, aux*, animState, skipFx)"},
+    {"name": "missile",       "kind": "label", "at": "0x885430C", "note": "missile launch (gun, origin*, dir*, entity, mv)"},
+    {"name": "canfire",       "kind": "call",  "at": "0x8853C74", "note": "missile Fire F_8853C4C: CanFire (vtable +0x48)"},
+    {"name": "ammo",          "kind": "call",  "at": "0x8853C88", "note": "missile Fire F_8853C4C: ammo use F_885422C"},
+    {"name": "spawn_test",    "kind": "label", "at": "0x911FC00", "note": "spawn group tick F_911FBB8, after the area test F_911FD64"},
+    {"name": "target",        "kind": "label", "at": "0x8D81990", "note": "enemy target getter (entity) -> target entity"},
+    {"name": "ff_hit",        "kind": "label", "at": "0x8ED21A4", "note": "shot step (shot, from, to)"},
+    {"name": "puppet_life",   "kind": "label", "at": "0x916AF30", "note": "player life ProcessDamage (life, info)"},
+    {"name": "puppet_kill",   "kind": "label", "at": "0x916EA18", "note": "player life Kill (life)"},
+    {"name": "cam_event1",    "kind": "label", "at": "0x8CD6BD4", "note": "camera event Execute(event, ctx): *ctx = entity"},
+    {"name": "cam_event2",    "kind": "label", "at": "0x8CD5E40"},
+    {"name": "cam_event3",    "kind": "label", "at": "0x8CD3EB8"},
+    {"name": "cam_event4",    "kind": "label", "at": "0x8CD35C8"},
+    {"name": "trigger1",      "kind": "label", "at": "0x8BDF920", "note": "event Execute(event, ctx): *ctx = entity"},
+    {"name": "trigger2",      "kind": "label", "at": "0x8CE6A9C", "note": "event Execute(event, ctx): *ctx = entity"},
+    {"name": "trigger3",      "kind": "label", "at": "0x8A63E80", "note": "scenario trigger dispatcher: x2 = entity"},
+    {"name": "selficon",      "kind": "label", "at": "0x8E9AC7C", "note": "minimap: the local Samus icon (F_8E9A904, x23 = icon node)"},
+    {"name": "marker_draw",   "kind": "label", "at": "0x8EA5710", "note": "minimap marker, after its refresh, before the draws (F_8EA53D0)"},
+    {"name": "marker_del",    "kind": "label", "at": "0x8EAAA48", "note": "marker delete (mgr, id)"},
+    {"name": "marker_delall", "kind": "label", "at": "0x8EAAF30", "note": "marker remove-all"},
+    {"name": "marker_hover",  "kind": "label", "at": "0x8B02628", "note": "pause map: marker under the cursor -> SMarkerData* or 0"},
+    {"name": "label_text",    "kind": "label", "at": "0x91F1468", "note": "GUI CLabel SetText(label, wide string*, force): the map inspector caption"},
+    {"name": "ctext_text",    "kind": "label", "at": "0x8B8B8B0", "note": "GUI CText SetText(text, wide string*)"},
+    {"name": "map_caption",   "kind": "label", "at": "0x8B45434", "note": "map menu caption update (menu): the caption text is a CStrId at menu+1232"}
+  ]
+}

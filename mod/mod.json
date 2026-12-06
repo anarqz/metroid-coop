@@ -4,7 +4,7 @@
   "description": "Play Metroid Dread together online, up to 4 players.",
   "author": "Alexandre",
   "license": "GPL-3.0-or-later",
-  "repo": "anarqz/metroid-coop",
+  "repo": "InfinityMP/MetroidCoop",
   "asset": "MetroidCoop-{version}.zip",
   "changelog": "mod/CHANGELOG.md",
   "keep": ["settings.ini", "*.log", "seen_this_run.txt"],

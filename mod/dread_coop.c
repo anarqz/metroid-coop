@@ -3654,7 +3654,7 @@ static void coop_tab(const SwrUi* ui) {
             ui->help_text(g_debug ? "Debug mode is on: the logs hold everything. Packs them and opens a new issue on GitHub."
                                   : "Packs the logs and opens a new issue on GitHub. For more detail, turn on Debug mode "
                                     "(Mods > Online Co-op > Options) and play until it happens again.");
-            if (ui->row_button("##coop_site", "Project page", "OPEN", 1)) A->open_url("https://github.com/anarqz/metroid-coop");
+            if (ui->row_button("##coop_site", "Project page", "OPEN", 1)) A->open_url("https://github.com/InfinityMP/MetroidCoop");
         }
     }
 }

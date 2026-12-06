@@ -1,5 +1,10 @@
 # Metroid Dread Online Co-op
 
+<p align="center">
+  <a href="https://discord.gg/d6fARnrnvF"><img src="https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join the Discord"></a>
+</p>
+<p align="center"><b>💬 Find co-op partners, get help and hear about new releases first. <a href="https://discord.gg/d6fARnrnvF">Join us on Discord</a>.</b></p>
+
 Play Metroid Dread together online, up to 4 players. A mod for the Metroid Dread (v2.1.0) PC recompilation, using
 its plugin API.
 
